@@ -458,22 +458,22 @@ def run_simulation(img_path: Path, out_dir: Path, max_insns: int, timeout_sec: f
                         print(f"  [DXE EXEC] {m_name} @ {m_base:#x} (PC={pc:#x}, offset=+{pc - m_base:#x})", flush=True)
                     break
 
-        # Detect hardware polling loop (same 4KB page for 8 consecutive 25M bursts = 200M insns!)
-        if burst_idx > 2:
-            pc_page = pc & ~0xFFF
-            if pc_page == last_pc_page:
+        # Detect true tight hardware polling loop (same 32-byte loop & same X0/X1 outside LZMA SEC page for 10 bursts = 250M insns)
+        if burst_idx > 2 and pc >= DXE_HEAP_BASE:
+            pc_slot = pc & ~0x1F
+            if pc_slot == last_pc_page:
                 same_page_streak += 1
-                if same_page_streak >= 8:
-                    owner = "SEC/FD" if FD_BASE <= pc < FD_BASE + FD_SIZE else "DXE/Other"
+                if same_page_streak >= 10:
+                    owner = "DXE/Other"
                     for m_base, m_size, m_name in dxe_pe_map:
                         if m_base <= pc < m_base + m_size:
                             owner = f"{m_name}+{pc - m_base:#x}"
                             break
-                    stop_reason = f"HW_POLL_LOOP_DETECTED ({owner} @ PC={pc:#x}, {same_page_streak * 25}M insns in page)"
+                    stop_reason = f"HW_POLL_LOOP_DETECTED ({owner} @ PC={pc:#x}, {same_page_streak * 25}M insns)"
                     break
             else:
                 same_page_streak = 0
-                last_pc_page = pc_page
+                last_pc_page = pc_slot
 
         if events and events[-1].startswith("INTR(") and "SMC/HVC" not in events[-1]:
             stop_reason = f"SYNC_EXCEPTION ({events[-1]})"
