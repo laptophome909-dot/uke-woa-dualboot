@@ -14,13 +14,13 @@ on:
           - minimal
           - stage2
       build_type:
-        description: "EDK2 build target"
+        description: "EDK2 build target (DEBUG prints live boot logs to framebuffer)"
         required: true
-        default: "RELEASE"
+        default: "DEBUG"
         type: choice
         options:
-          - RELEASE
           - DEBUG
+          - RELEASE
 
 env:
   CI_BUILD: true
@@ -38,7 +38,7 @@ jobs:
           if [ -f uke-woa-dualboot-cloudbuild.tar.gz ] && [ ! -d overlay ]; then
             tar -xzf uke-woa-dualboot-cloudbuild.tar.gz
           fi
-          ls -la overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke.dtb
+          ls -la overlay/BootShim/BootShim.S overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke.dtb
           ls overlay/Binaries/uke/QcomPkg/Drivers | wc -l
 
       - name: Clone Project-Silicium/Mu-Silicium
@@ -51,8 +51,9 @@ jobs:
           bash ./setup_env.sh -p apt
           sudo apt-get install -y acpica-tools
 
-      - name: Apply uke overlay, stock Binaries/uke, and uke.dtb
+      - name: Apply uke overlay, BootShim cache-flush patch, Binaries/uke, and uke.dtb
         run: |
+          cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
           mkdir -p build-mu-silicium/Resources/DTBs
           cp -rv overlay/Resources/DTBs/uke.dtb build-mu-silicium/Resources/DTBs/uke.dtb
@@ -78,14 +79,14 @@ jobs:
       - name: Build Mu-Silicium UEFI for uke
         working-directory: build-mu-silicium
         run: |
-          BUILD_TYPE="${{ github.event.inputs.build_type || 'RELEASE' }}"
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'DEBUG' }}"
           python3 build_uefi.py -d uke -r "$BUILD_TYPE"
           ls -lh Mu-uke*.img
 
       - name: Upload Mu-uke.img UEFI artifact
         uses: actions/upload-artifact@v4
         with:
-          name: uke-uefi-${{ github.event.inputs.dsdt_mode || 'minimal' }}-${{ github.event.inputs.build_type || 'RELEASE' }}
+          name: uke-uefi-${{ github.event.inputs.dsdt_mode || 'minimal' }}-${{ github.event.inputs.build_type || 'DEBUG' }}
           path: |
             build-mu-silicium/Mu-uke*.img
             build-mu-silicium/Build/ukePkg/**/SILICIUM_UEFI.fd
