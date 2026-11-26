@@ -1,0 +1,63 @@
+name: Simulate Xiaomi Pad 7 (uke) UEFI on AArch64 CPU
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/simulate-uke-uefi.yml"
+      - "sim/**"
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions Run ID containing uke-uefi-FINAL-verified"
+        required: true
+        default: "45828351945"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  simulate-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Unpack simulator script if inside tar.gz
+        run: |
+          if [ -f uke-woa-dualboot-cloudbuild.tar.gz ] && [ ! -f sim/sm7675_uefi_sim.py ]; then
+            tar -xzf uke-woa-dualboot-cloudbuild.tar.gz
+          fi
+          ls -la sim/sm7675_uefi_sim.py
+
+      - name: Download uke-uefi-FINAL-verified artifact from Run #9
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID="${{ github.event.inputs.run_id || '45828351945' }}"
+          mkdir -p artifact-final
+          gh run download "$RUN_ID" -n uke-uefi-FINAL-verified -D artifact-final
+          ls -lh artifact-final/
+
+      - name: Install Unicorn AArch64 CPU emulator + Pillow
+        run: |
+          python3 -m pip install --break-system-packages unicorn pillow
+
+      - name: Execute real AArch64 CPU simulation on DEBUG & RELEASE Mu-uke images
+        run: |
+          set -o pipefail
+          mkdir -p sim-output
+          python3 sim/sm7675_uefi_sim.py \
+            artifact-final/Mu-uke-windows-DEBUG.img \
+            artifact-final/Mu-uke-windows-RELEASE.img \
+            --out-dir sim-output \
+            --max-insns 200000000 | tee sim-output/sim_report.txt
+
+      - name: Upload simulation report & rendered 0xE3940000 framebuffer PNG
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-uefi-sim-results
+          path: sim-output/*
