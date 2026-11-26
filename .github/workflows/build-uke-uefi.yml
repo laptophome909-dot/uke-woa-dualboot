@@ -48,7 +48,7 @@ jobs:
           sudo apt-get install -y acpica-tools device-tree-compiler
           python3 -m pip install --break-system-packages unicorn pillow
 
-      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, Bulletproof KEP, and clean Cliffs7P base DTB
+      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, Caller-Walk KEP, and clean Cliffs7P base DTB
         run: |
           cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
           python3 - <<'PY'
@@ -75,11 +75,11 @@ jobs:
           src = p.read_text(encoding="utf-8")
           nl = "\r\n" if "\r\n" in src else "\n"
           old = (
-              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\\n", (UINT32)GicInterrupt));{nl}'
+              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\n", (UINT32)GicInterrupt));{nl}'
               f'    GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);'
           )
           new = (
-              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\\n", (UINT32)GicInterrupt));{nl}'
+              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\n", (UINT32)GicInterrupt));{nl}'
               f'    GicV3DisableInterruptSource (&gHardwareInterruptV3Protocol, GicInterrupt);{nl}'
               f'    GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);'
           )
@@ -87,46 +87,104 @@ jobs:
           p.write_text(src.replace(old, new, 1), encoding="utf-8")
           print("Patched ArmGicV3Dxe.c to mask unhandled spurious level IRQs.")
 
-          # 3. Bulletproof KernelErrataPatcherLib (KEP) so WinPE boot.wim & Win11 24H2 winload.efi
-          #    can NEVER silently skip ACTLR_EL1 / AMCNTENSET0_EL0 / GICv3 IRM patching:
-          #      - Raise MAX_LOADER_RANGES from 64 -> 1024 (UINT16 counter)
-          #      - Track both EfiLoaderCode and EfiLoaderData allocations
-          #      - Re-scan tracked allocations inside KepExitBootServicesHook if mWinloadBase == 0
-          #      - Always log [KEP] EBS Hook status on DEBUG screen right above ExitBootServices!
+          # 3. Bulletproof KEP v5:
+          #    - Locate winload.efi directly from __builtin_return_address(0) inside KepExitBootServicesHook
+          #      by walking backward 4KB-aligned to its MZ + PE\0\0 header and reading .text section!
+          #    - Immune to AllocatePages memory type, MAX_LOADER_RANGES limit, or Export Directory name!
+          #    - Also add auto-offset fallback in PatchWinloadTransferToKernel if a 24H2 servicing update
+          #      shifted OslArm64TransferToKernel outside the 7 hardcoded offsets.
           kep_h = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib/KernelErrataPatcherLib.h")
           kh_src = kep_h.read_text(encoding="utf-8")
           kh_new, n_sub = re.subn(r"(#define\s+MAX_LOADER_RANGES\s+)\d+", r"\g<1>1024", kh_src)
-          assert n_sub == 1, "Could not patch MAX_LOADER_RANGES in KernelErrataPatcherLib.h"
+          assert n_sub == 1, "Could not patch MAX_LOADER_RANGES"
           kep_h.write_text(kh_new, encoding="utf-8")
 
           kep_c = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib/KernelErrataPatcherLib.c")
           kc_src = kep_c.read_text(encoding="utf-8")
           knl = "\r\n" if "\r\n" in kc_src else "\n"
+          kc_src = kc_src.replace('#include <Library/DebugLib.h>', '#include <Library/BaseLib.h>' + knl + '#include <Library/DebugLib.h>' + knl + '#include <IndustryStandard/PeImage.h>', 1)
           kc_src = kc_src.replace("STATIC UINT8                LoaderCount                   = 0;", "STATIC UINT16               LoaderCount                   = 0;", 1)
-          kc_src = kc_src.replace("if (MemoryType == EfiLoaderCode && LoaderCount < MAX_LOADER_RANGES) {", "if ((MemoryType == EfiLoaderCode || MemoryType == EfiLoaderData) && LoaderCount < MAX_LOADER_RANGES) {", 1)
           kc_src = kc_src.replace("for (UINT8 i = 0; i < LoaderCount; i++) {", "for (UINT16 i = 0; i < LoaderCount; i++) {", 1)
 
           ebs_old = f"  // Verify Winload Memory Range{knl}  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}    goto exit;{knl}  }}"
-          ebs_new = (
-              f"  // Final re-scan in case winload.efi was populated after the last AllocatePages call{knl}"
-              f"  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}"
-              f"    if (KepParseAllocatedMemory (0, 0, EfiMaxMemoryType)) {{{knl}"
-              f'      DEBUG ((EFI_D_ERROR, "[KEP] Late-found Winload .text = 0x%p - 0x%p\\n", mWinloadBase, mWinloadEnd));{knl}'
-              f"      if (!EFI_ERROR (SetWinloadProtection (FALSE))) {{{knl}"
-              f"        ApplyPlatformErrataPatches (mWinloadBase, mWinloadEnd);{knl}"
-              f"        SetWinloadProtection (TRUE);{knl}"
-              f"      }}{knl}"
-              f"    }}{knl}"
-              f"  }}{knl}"
-              f'  DEBUG ((EFI_D_ERROR, "[KEP] EBS Hook: Winload=0x%p..0x%p\\n", mWinloadBase, mWinloadEnd));{knl}'
-              f"  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}"
-              f"    goto exit;{knl}"
-              f"  }}"
-          )
+          ebs_new = f"""  // Fallback: locate winload.efi directly from ExitBootServices() caller return address!
+  if (mWinloadBase == 0 || mWinloadEnd == 0) {{
+    EFI_PHYSICAL_ADDRESS CallerPc = (EFI_PHYSICAL_ADDRESS)(UINTN)__builtin_return_address (0);
+    EFI_PHYSICAL_ADDRESS Page     = CallerPc & ~(EFI_PHYSICAL_ADDRESS)0xFFFULL;
+    EFI_PHYSICAL_ADDRESS MinAddr  = (Page > SIZE_4MB) ? (Page - SIZE_4MB) : 0;
+    EFI_PHYSICAL_ADDRESS ImgBase  = 0;
+
+    while (Page >= MinAddr) {{
+      EFI_IMAGE_DOS_HEADER *Dos = (EFI_IMAGE_DOS_HEADER *)(UINTN)Page;
+      if (Dos->e_magic == EFI_IMAGE_DOS_SIGNATURE && Dos->e_lfanew >= 0x40 && Dos->e_lfanew <= 0x400) {{
+        EFI_IMAGE_NT_HEADERS64 *Nt = (EFI_IMAGE_NT_HEADERS64 *)(UINTN)(Page + Dos->e_lfanew);
+        if (Nt->Signature == EFI_IMAGE_NT_SIGNATURE && Nt->OptionalHeader.Magic == EFI_IMAGE_NT_OPTIONAL_HDR64_MAGIC) {{
+          EFI_IMAGE_SECTION_HEADER *Sec = (EFI_IMAGE_SECTION_HEADER *)((UINTN)&Nt->OptionalHeader + Nt->FileHeader.SizeOfOptionalHeader);
+          ImgBase = Page;
+          for (UINT16 s = 0; s < Nt->FileHeader.NumberOfSections; s++) {{
+            if (AsciiStrnCmp ((CHAR8 *)Sec[s].Name, ".text", 5) == 0) {{
+              mWinloadBase = ImgBase + Sec[s].VirtualAddress;
+              mWinloadEnd  = mWinloadBase + Sec[s].SizeOfRawData;
+              break;
+            }}
+          }}
+          break;
+        }}
+      }}
+      if (Page < 0x1000) {{ break; }}
+      Page -= 0x1000;
+    }}
+
+    DEBUG ((EFI_D_ERROR, "[KEP] CallerWalk PC=0x%p Base=0x%p .text=0x%p..0x%p\\n", (VOID *)(UINTN)CallerPc, (VOID *)(UINTN)ImgBase, (VOID *)(UINTN)mWinloadBase, (VOID *)(UINTN)mWinloadEnd));
+    if (mWinloadBase != 0 && mWinloadEnd != 0) {{
+      if (!EFI_ERROR (SetWinloadProtection (FALSE))) {{
+        ApplyPlatformErrataPatches (mWinloadBase, mWinloadEnd);
+        SetWinloadProtection (TRUE);
+      }}
+    }}
+  }}
+  DEBUG ((EFI_D_ERROR, "[KEP] EBS Hook: Winload=0x%p..0x%p\\n", (VOID *)(UINTN)mWinloadBase, (VOID *)(UINTN)mWinloadEnd));
+  if (mWinloadBase == 0 || mWinloadEnd == 0) {{
+    goto exit;
+  }}""".replace("\n", knl)
           assert ebs_old in kc_src, "Could not locate Verify Winload Memory Range in KernelErrataPatcherLib.c"
           kc_src = kc_src.replace(ebs_old, ebs_new, 1)
           kep_c.write_text(kc_src, encoding="utf-8")
-          print("Patched KernelErrataPatcherLib.h/.c (MAX_LOADER_RANGES=1024 + late EBS scan + loud [KEP] log)")
+
+          # Add fallback auto-scan in Winload.c if none of the 7 hardcoded offsets match
+          wl_c = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib/Winload.c")
+          wc_src = wl_c.read_text(encoding="utf-8")
+          wnl = "\r\n" if "\r\n" in wc_src else "\n"
+          fail_old = f'  // Show Failure{wnl}  DEBUG ((EFI_D_ERROR, "[WINLOAD] Failed to Detect Codebase Semester!\n"));'
+          fail_new = f"""  // Fallback auto-scan for 24H2/25H2 shifted OslArm64TransferToKernel offsets (0x0..0x1800 step 0x10)
+  for (UINT32 Off = 0; Off <= 0x1800; Off += 0x10) {{
+    EFI_PHYSICAL_ADDRESS TransferToKernelAddr    = mWinloadBase + Off;
+    EFI_PHYSICAL_ADDRESS NewTransferToKernelAddr = TransferToKernelAddr - ShellCodeSize;
+    for (EFI_PHYSICAL_ADDRESS Current = TransferToKernelAddr; Current < mWinloadEnd - 8; Current += ARM64_INSTRUCTION_LENGTH) {{
+      if (ARM64_INSTRUCTION (Current) != ARM64_BRANCH_LOCATION_INSTRUCTION (Current, TransferToKernelAddr)) {{
+        continue;
+      }}
+      UINT32 NextInsn = ARM64_INSTRUCTION (Current + ARM64_TOTAL_INSTRUCTION_LENGTH (1));
+      if (NextInsn != 0xD2800002 && NextInsn != 0x52800014 && NextInsn != 0x52800015) {{
+        continue;
+      }}
+      DEBUG ((EFI_D_ERROR, "[WINLOAD] Auto-Detected TransferToKernel Offset=0x%x Next=0x%x\\n", Off, NextInsn));
+      CopyMem ((VOID *)(UINTN)NewTransferToKernelAddr, (CONST VOID *)ShellCode, ShellCodeSize);
+      ARM64_INSTRUCTION (Current) = ARM64_BRANCH_LOCATION_INSTRUCTION (Current, NewTransferToKernelAddr);
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)NewTransferToKernelAddr, ShellCodeSize);
+      InvalidateInstructionCacheRange   ((VOID *)(UINTN)NewTransferToKernelAddr, ShellCodeSize);
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)Current, ARM64_INSTRUCTION_LENGTH);
+      InvalidateInstructionCacheRange   ((VOID *)(UINTN)Current, ARM64_INSTRUCTION_LENGTH);
+      DEBUG ((EFI_D_ERROR, "[WINLOAD] Auto-Injected ShellCode @ 0x%p Branch @ 0x%p\\n", (VOID *)(UINTN)NewTransferToKernelAddr, (VOID *)(UINTN)Current));
+      return;
+    }}
+  }}
+
+  // Show Failure
+  DEBUG ((EFI_D_ERROR, "[WINLOAD] Failed to Detect Codebase Semester!\\n"));""".replace("\n", wnl)
+          assert fail_old in wc_src, "Could not locate failure block in Winload.c"
+          wl_c.write_text(wc_src.replace(fail_old, fail_new, 1), encoding="utf-8")
+          print("Patched KEP v5: CallerWalk __builtin_return_address(0) + Winload auto-offset scan!")
           PY
 
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
@@ -162,7 +220,7 @@ jobs:
           fi
           ls -lh DSDT.aml
 
-      - name: Build & Binary-Verify v4 Bulletproof-KEP UFS+MSD DEBUG & RELEASE images
+      - name: Build & Binary-Verify v5 CallerWalk-KEP UFS+MSD DEBUG & RELEASE images
         working-directory: build-mu-silicium
         run: |
           mkdir -p out-final
@@ -207,23 +265,23 @@ jobs:
             cp "Build/ukePkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd" "out-final/SILICIUM_UEFI-${VARIANT}-${TARGET}.fd"
           }
 
-          build_variant "UFS-MSD-KEP" 2 "DEBUG"
-          build_variant "UFS-MSD-KEP" 2 "RELEASE"
+          build_variant "UFS-MSD-KEP5" 2 "DEBUG"
+          build_variant "UFS-MSD-KEP5" 2 "RELEASE"
           ls -lh out-final/
 
-      - name: Run live Unicorn AArch64 CPU simulation on v4 Bulletproof-KEP images
+      - name: Run live Unicorn AArch64 CPU simulation on v5 CallerWalk-KEP images
         run: |
           set -o pipefail
           python3 sim/sm7675_uefi_sim.py \
-            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP-DEBUG.img \
-            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP-RELEASE.img \
+            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP5-DEBUG.img \
+            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP5-RELEASE.img \
             --out-dir build-mu-silicium/out-final/sim \
             --max-insns 2000000000 \
             --timeout 35 | tee build-mu-silicium/out-final/sim_report.txt
 
-      - name: Upload v4 Bulletproof-KEP binary+CPU-verified Mu-uke UEFI artifacts
+      - name: Upload v5 CallerWalk-KEP binary+CPU-verified Mu-uke UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: uke-uefi-v4-kep-verified
+          name: uke-uefi-v5-kep-caller-verified
           path: build-mu-silicium/out-final/*
           compression-level: 9
