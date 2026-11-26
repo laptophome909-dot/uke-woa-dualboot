@@ -38,7 +38,7 @@ jobs:
           if [ -f uke-woa-dualboot-cloudbuild.tar.gz ] && [ ! -d overlay ]; then
             tar -xzf uke-woa-dualboot-cloudbuild.tar.gz
           fi
-          ls -la overlay/BootShim/BootShim.S overlay/Resources/MuPatches/Gic-Spurious.patch overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke.dtb
+          ls -la overlay/BootShim/BootShim.S overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke.dtb
           ls overlay/Binaries/uke/QcomPkg/Drivers | wc -l
 
       - name: Clone Project-Silicium/Mu-Silicium
@@ -51,10 +51,27 @@ jobs:
           bash ./setup_env.sh -p apt
           sudo apt-get install -y acpica-tools
 
-      - name: Apply uke overlay, BootShim cache-flush, Gic-Spurious patch, Binaries/uke, and uke.dtb
+      - name: Apply uke overlay, BootShim cache-flush, GIC spurious-IRQ mask, Binaries/uke, and uke.dtb
         run: |
           cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
-          git -C build-mu-silicium/Mu_Basecore apply --ignore-whitespace "$(pwd)/overlay/Resources/MuPatches/Gic-Spurious.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build-mu-silicium/Mu_Basecore/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c")
+          src = p.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in src else "\n"
+          old = (
+              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\\n", (UINT32)GicInterrupt));{nl}'
+              f'    GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);'
+          )
+          new = (
+              f'    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\\n", (UINT32)GicInterrupt));{nl}'
+              f'    GicV3DisableInterruptSource (&gHardwareInterruptV3Protocol, GicInterrupt);{nl}'
+              f'    GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);'
+          )
+          assert old in src, "Could not locate Spurious GIC interrupt block in ArmGicV3Dxe.c"
+          p.write_text(src.replace(old, new, 1), encoding="utf-8")
+          print("Patched ArmGicV3Dxe.c to mask unhandled spurious level IRQs.")
+          PY
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
           mkdir -p build-mu-silicium/Resources/DTBs
           cp -rv overlay/Resources/DTBs/uke.dtb build-mu-silicium/Resources/DTBs/uke.dtb
