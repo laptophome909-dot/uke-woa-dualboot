@@ -10,13 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       dsdt_mode:
-        description: "ACPI DSDT stage (minimal = WinPE safe, stage2 = UFS0 + URS0)"
+        description: "ACPI DSDT stage (stage2 = peridot PR#63 UFS0+URS0, minimal = CPU0..7 only)"
         required: true
-        default: "minimal"
+        default: "stage2"
         type: choice
         options:
-          - minimal
           - stage2
+          - minimal
 
 env:
   CI_BUILD: true
@@ -48,12 +48,14 @@ jobs:
           sudo apt-get install -y acpica-tools device-tree-compiler
           python3 -m pip install --break-system-packages unicorn pillow
 
-      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, Gunyah WDT, and clean Cliffs7P base DTB
+      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, Bulletproof KEP, and clean Cliffs7P base DTB
         run: |
           cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
+          # 1. Fix SPSel=0 entry bug on Xiaomi Pad 7 (uke) ABL in ModuleEntryPoint.S
           ep = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ModuleEntryPoint.S")
           ep_src = ep.read_text(encoding="utf-8")
           ep_nl = "\r\n" if "\r\n" in ep_src else "\n"
@@ -68,6 +70,7 @@ jobs:
           ep.write_text(ep_src.replace(ep_old, ep_new, 1), encoding="utf-8")
           print("Patched ModuleEntryPoint.S with msr SPSel, #1; isb")
 
+          # 2. Mask unhandled level-triggered spurious GIC interrupts in ArmGicV3Dxe.c
           p = Path("build-mu-silicium/Mu_Basecore/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c")
           src = p.read_text(encoding="utf-8")
           nl = "\r\n" if "\r\n" in src else "\n"
@@ -83,6 +86,47 @@ jobs:
           assert old in src, "Could not locate Spurious GIC interrupt block in ArmGicV3Dxe.c"
           p.write_text(src.replace(old, new, 1), encoding="utf-8")
           print("Patched ArmGicV3Dxe.c to mask unhandled spurious level IRQs.")
+
+          # 3. Bulletproof KernelErrataPatcherLib (KEP) so WinPE boot.wim & Win11 24H2 winload.efi
+          #    can NEVER silently skip ACTLR_EL1 / AMCNTENSET0_EL0 / GICv3 IRM patching:
+          #      - Raise MAX_LOADER_RANGES from 64 -> 1024 (UINT16 counter)
+          #      - Track both EfiLoaderCode and EfiLoaderData allocations
+          #      - Re-scan tracked allocations inside KepExitBootServicesHook if mWinloadBase == 0
+          #      - Always log [KEP] EBS Hook status on DEBUG screen right above ExitBootServices!
+          kep_h = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib/KernelErrataPatcherLib.h")
+          kh_src = kep_h.read_text(encoding="utf-8")
+          kh_new, n_sub = re.subn(r"(#define\s+MAX_LOADER_RANGES\s+)\d+", r"\g<1>1024", kh_src)
+          assert n_sub == 1, "Could not patch MAX_LOADER_RANGES in KernelErrataPatcherLib.h"
+          kep_h.write_text(kh_new, encoding="utf-8")
+
+          kep_c = Path("build-mu-silicium/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib/KernelErrataPatcherLib.c")
+          kc_src = kep_c.read_text(encoding="utf-8")
+          knl = "\r\n" if "\r\n" in kc_src else "\n"
+          kc_src = kc_src.replace("STATIC UINT8                LoaderCount                   = 0;", "STATIC UINT16               LoaderCount                   = 0;", 1)
+          kc_src = kc_src.replace("if (MemoryType == EfiLoaderCode && LoaderCount < MAX_LOADER_RANGES) {", "if ((MemoryType == EfiLoaderCode || MemoryType == EfiLoaderData) && LoaderCount < MAX_LOADER_RANGES) {", 1)
+          kc_src = kc_src.replace("for (UINT8 i = 0; i < LoaderCount; i++) {", "for (UINT16 i = 0; i < LoaderCount; i++) {", 1)
+
+          ebs_old = f"  // Verify Winload Memory Range{knl}  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}    goto exit;{knl}  }}"
+          ebs_new = (
+              f"  // Final re-scan in case winload.efi was populated after the last AllocatePages call{knl}"
+              f"  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}"
+              f"    if (KepParseAllocatedMemory (0, 0, EfiMaxMemoryType)) {{{knl}"
+              f'      DEBUG ((EFI_D_ERROR, "[KEP] Late-found Winload .text = 0x%p - 0x%p\\n", mWinloadBase, mWinloadEnd));{knl}'
+              f"      if (!EFI_ERROR (SetWinloadProtection (FALSE))) {{{knl}"
+              f"        ApplyPlatformErrataPatches (mWinloadBase, mWinloadEnd);{knl}"
+              f"        SetWinloadProtection (TRUE);{knl}"
+              f"      }}{knl}"
+              f"    }}{knl}"
+              f"  }}{knl}"
+              f'  DEBUG ((EFI_D_ERROR, "[KEP] EBS Hook: Winload=0x%p..0x%p\\n", mWinloadBase, mWinloadEnd));{knl}'
+              f"  if (mWinloadBase == 0 || mWinloadEnd == 0) {{{knl}"
+              f"    goto exit;{knl}"
+              f"  }}"
+          )
+          assert ebs_old in kc_src, "Could not locate Verify Winload Memory Range in KernelErrataPatcherLib.c"
+          kc_src = kc_src.replace(ebs_old, ebs_new, 1)
+          kep_c.write_text(kc_src, encoding="utf-8")
+          print("Patched KernelErrataPatcherLib.h/.c (MAX_LOADER_RANGES=1024 + late EBS scan + loud [KEP] log)")
           PY
 
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
@@ -107,18 +151,18 @@ jobs:
           rm -rf build-mu-silicium/Binaries/uke
           cp -rv overlay/Binaries/uke build-mu-silicium/Binaries/uke
 
-      - name: Compile SM7675 DSDT.aml
+      - name: Compile SM7675 DSDT.aml (Stage-2 UFS0 + URS0 + CPU0..7)
         working-directory: build-mu-silicium/Silicium-ACPI/Platforms/Xiaomi/uke
         run: |
-          DSDT_MODE="${{ github.event.inputs.dsdt_mode || 'minimal' }}"
-          if [ "$DSDT_MODE" = "stage2" ]; then
-            iasl -tc -p DSDT DSDT.asl
-          else
+          DSDT_MODE="${{ github.event.inputs.dsdt_mode || 'stage2' }}"
+          if [ "$DSDT_MODE" = "minimal" ]; then
             iasl -tc -p DSDT DSDT_Minimal.asl
+          else
+            iasl -tc -p DSDT DSDT.asl
           fi
           ls -lh DSDT.aml
 
-      - name: Build & Binary-Verify Clean UFS+Buttons (1) and UFS+Buttons+USB-MSD (2) Mu-uke images
+      - name: Build & Binary-Verify v4 Bulletproof-KEP UFS+MSD DEBUG & RELEASE images
         working-directory: build-mu-silicium
         run: |
           mkdir -p out-final
@@ -163,28 +207,23 @@ jobs:
             cp "Build/ukePkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd" "out-final/SILICIUM_UEFI-${VARIANT}-${TARGET}.fd"
           }
 
-          # 1. UFS-MSD-DEBUG: Clean UFS + Buttons + USB Mass Storage (NO RamManagerDxe, NO Charger/PIL/Limits)
-          build_variant "UFS-MSD" 2 "DEBUG"
-          # 2. UFS-BUTTONS-DEBUG: Clean UFS + Buttons only (bisect fallback if USB stack resets)
-          build_variant "UFS-BUTTONS" 1 "DEBUG"
-          # 3. UFS-MSD-RELEASE: Clean release build for daily Windows dual-boot
-          build_variant "UFS-MSD" 2 "RELEASE"
+          build_variant "UFS-MSD-KEP" 2 "DEBUG"
+          build_variant "UFS-MSD-KEP" 2 "RELEASE"
           ls -lh out-final/
 
-      - name: Run live Unicorn AArch64 CPU simulation on v3 UFS+MSD images
+      - name: Run live Unicorn AArch64 CPU simulation on v4 Bulletproof-KEP images
         run: |
           set -o pipefail
           python3 sim/sm7675_uefi_sim.py \
-            build-mu-silicium/out-final/Mu-uke-UFS-MSD-DEBUG.img \
-            build-mu-silicium/out-final/Mu-uke-UFS-BUTTONS-DEBUG.img \
-            build-mu-silicium/out-final/Mu-uke-UFS-MSD-RELEASE.img \
+            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP-DEBUG.img \
+            build-mu-silicium/out-final/Mu-uke-UFS-MSD-KEP-RELEASE.img \
             --out-dir build-mu-silicium/out-final/sim \
             --max-insns 2000000000 \
             --timeout 35 | tee build-mu-silicium/out-final/sim_report.txt
 
-      - name: Upload v3 UFS+MSD binary+CPU-verified Mu-uke UEFI artifacts
+      - name: Upload v4 Bulletproof-KEP binary+CPU-verified Mu-uke UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: uke-uefi-v3-ufs-msd-verified
+          name: uke-uefi-v4-kep-verified
           path: build-mu-silicium/out-final/*
           compression-level: 9
