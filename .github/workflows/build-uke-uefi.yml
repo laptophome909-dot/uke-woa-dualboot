@@ -13,14 +13,6 @@ on:
         options:
           - minimal
           - stage2
-      build_type:
-        description: "EDK2 build target (DEBUG prints live boot logs to framebuffer)"
-        required: true
-        default: "DEBUG"
-        type: choice
-        options:
-          - DEBUG
-          - RELEASE
 
 env:
   CI_BUILD: true
@@ -51,7 +43,7 @@ jobs:
           bash ./setup_env.sh -p apt
           sudo apt-get install -y acpica-tools device-tree-compiler
 
-      - name: Apply uke overlay, BootShim cache-flush, SPSel=#1 fix, GIC spurious-IRQ mask, Binaries/uke, and uke.dtb
+      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, patched Binaries/uke, and uke.dtb
         run: |
           cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
           python3 - <<'PY'
@@ -92,7 +84,6 @@ jobs:
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
           mkdir -p build-mu-silicium/Resources/DTBs
           cp -rv overlay/Resources/DTBs/uke.dtb build-mu-silicium/Resources/DTBs/uke.dtb
-          # Ensure uke.dtb splash_region has label="cont_splash_region" and reg=0xE3940000+0x2B00000
           fdtput -t s build-mu-silicium/Resources/DTBs/uke.dtb /reserved-memory/splash_region label cont_splash_region || true
           fdtput -t x build-mu-silicium/Resources/DTBs/uke.dtb /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000 || true
           rm -rf build-mu-silicium/Platforms/Xiaomi/ukePkg
@@ -114,25 +105,50 @@ jobs:
           fi
           ls -lh DSDT.aml
 
-      - name: Build Mu-Silicium UEFI for uke (+ clean gzip+DTB noramdisk v4 image)
+      - name: Build & Binary-Verify DEBUG + RELEASE Mu-uke images
         working-directory: build-mu-silicium
         run: |
-          BUILD_TYPE="${{ github.event.inputs.build_type || 'DEBUG' }}"
-          python3 build_uefi.py -d uke -r "$BUILD_TYPE"
-          # Build exact gzip(BootShim+FD)+DTB Android v4 image with 0-byte ramdisk (matches UniXNU-uke)
+          mkdir -p out-final
           : > empty_ramdisk
-          python3 Resources/Scripts/mkbootimg.py \
-            --kernel "Build/ukePkg/uke-kernel" \
-            --ramdisk empty_ramdisk \
-            --header_version 4 \
-            -o Mu-uke-gzip-dtb-noramdisk.img
-          ls -lh Mu-uke*.img
+          for TARGET in DEBUG RELEASE; do
+            echo "=== Building uke ($TARGET) ==="
+            python3 build_uefi.py -d uke -r "$TARGET"
 
-      - name: Upload Mu-uke UEFI artifacts
+            # Mandatory binary assertions: prove BootShim _Payload offset, ARM64 header,
+            # cache-flush opcodes, and SPSel=#1 opcode BEFORE accepting the build!
+            python3 - "$TARGET" <<'PY'
+          import struct, sys
+          from pathlib import Path
+          target = sys.argv[1]
+          shim = Path("BootShim/BootShim.bin").read_bytes()
+          fd   = Path(f"Build/ukePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd").read_bytes()
+          assert len(fd) == 0x300000, f"FD size {len(fd):#x} != 0x300000"
+          assert shim[56:60] == b"ARM\x64", "BootShim missing ARM64 magic"
+          base, img_size = struct.unpack_from("<QQ", shim, 8)
+          assert base == 0xA7100000, f"text_offset {base:#x} != 0xA7100000"
+          assert img_size == len(shim) + len(fd), f"image_size {img_size:#x} != {len(shim)+len(fd):#x} (missing _Payload label!)"
+          adr = struct.unpack_from("<I", shim, 0)[0]
+          payload_off = (((adr >> 5) & 0x7FFFF) << 2) | ((adr >> 29) & 3)
+          assert payload_off == len(shim), f"adr x1, _Payload offset {payload_off:#x} != shimLen {len(shim):#x}"
+          assert b"\x28\x7a\x0b\xd5" in shim, "BootShim missing dc cvac, x8"
+          assert b"\x1f\x75\x08\xd5" in shim, "BootShim missing ic iallu"
+          assert b"\xbf\x41\x00\xd5" in fd,   "SILICIUM_UEFI.fd missing msr SPSel, #1"
+          print(f"[VERIFIED {target}] BootShim len={len(shim):#x} _Payload={payload_off:#x} img_size={img_size:#x} dc_cvac=OK ic_iallu=OK SPSel=OK")
+          PY
+
+            # Package clean Android v4 image (gzip(BootShim+FD)+uke.dtb, ramdiskSize=0)
+            python3 Resources/Scripts/mkbootimg.py \
+              --kernel "Build/ukePkg/uke-kernel" \
+              --ramdisk empty_ramdisk \
+              --header_version 4 \
+              -o "out-final/Mu-uke-windows-${TARGET}.img"
+            cp "Build/ukePkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd" "out-final/SILICIUM_UEFI-${TARGET}.fd"
+          done
+          ls -lh out-final/
+
+      - name: Upload FINAL binary-verified Mu-uke UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: uke-uefi-${{ github.event.inputs.dsdt_mode || 'minimal' }}-${{ github.event.inputs.build_type || 'DEBUG' }}-spsel
-          path: |
-            build-mu-silicium/Mu-uke*.img
-            build-mu-silicium/Build/ukePkg/**/SILICIUM_UEFI.fd
+          name: uke-uefi-FINAL-verified
+          path: build-mu-silicium/out-final/*
           compression-level: 9
