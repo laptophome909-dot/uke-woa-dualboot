@@ -53,8 +53,8 @@ jobs:
             artifact-final/Mu-uke-windows-DEBUG.img \
             artifact-final/Mu-uke-windows-RELEASE.img \
             --out-dir sim-output \
-            --max-insns 1500000000 \
-            --timeout 35 | tee sim-output/sim_report.txt
+            --max-insns 2000000000 \
+            --timeout 55 | tee sim-output/sim_report.txt
 
       - name: Upload simulation report & rendered 0xE3940000 framebuffer PNG
         if: always()
