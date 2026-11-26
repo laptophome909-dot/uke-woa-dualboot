@@ -3,6 +3,10 @@ name: Build Xiaomi Pad 7 (uke) Windows UEFI
 on:
   push:
     branches: ["main"]
+    paths:
+      - "uke-woa-dualboot-cloudbuild.tar.gz"
+      - "overlay/**"
+      - ".github/workflows/build-uke-uefi.yml"
   workflow_dispatch:
     inputs:
       dsdt_mode:
@@ -27,23 +31,24 @@ jobs:
 
       - name: Unpack cloudbuild archive if present
         run: |
-          if [ -f uke-woa-dualboot-cloudbuild.tar.gz ] && [ ! -d overlay ]; then
+          if [ -f uke-woa-dualboot-cloudbuild.tar.gz ]; then
             tar -xzf uke-woa-dualboot-cloudbuild.tar.gz
           fi
-          ls -la overlay/BootShim/BootShim.S overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke.dtb
+          ls -la overlay/BootShim/BootShim.S overlay/Platforms/Xiaomi/ukePkg overlay/Resources/DTBs/uke-cliffs7p-base.dtb
           ls overlay/Binaries/uke/QcomPkg/Drivers | wc -l
 
       - name: Clone Project-Silicium/Mu-Silicium
         run: |
           git clone --recursive --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git build-mu-silicium
 
-      - name: Install Mu-Silicium dependencies + iasl + dtc
+      - name: Install Mu-Silicium dependencies + iasl + dtc + Unicorn simulator
         working-directory: build-mu-silicium
         run: |
           bash ./setup_env.sh -p apt
           sudo apt-get install -y acpica-tools device-tree-compiler
+          python3 -m pip install --break-system-packages unicorn pillow
 
-      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, patched Binaries/uke, and uke.dtb
+      - name: Apply uke overlay, BootShim, SPSel=#1, GIC spurious-IRQ mask, Gunyah WDT, and clean Cliffs7P base DTB
         run: |
           cp -v overlay/BootShim/BootShim.S build-mu-silicium/BootShim/BootShim.S
           python3 - <<'PY'
@@ -81,11 +86,25 @@ jobs:
           p.write_text(src.replace(old, new, 1), encoding="utf-8")
           print("Patched ArmGicV3Dxe.c to mask unhandled spurious level IRQs.")
           PY
+
           cp -rv overlay/Resources/Configs/uke.toml build-mu-silicium/Resources/Configs/uke.toml
           mkdir -p build-mu-silicium/Resources/DTBs
-          cp -rv overlay/Resources/DTBs/uke.dtb build-mu-silicium/Resources/DTBs/uke.dtb
-          fdtput -t s build-mu-silicium/Resources/DTBs/uke.dtb /reserved-memory/splash_region label cont_splash_region || true
-          fdtput -t x build-mu-silicium/Resources/DTBs/uke.dtb /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000 || true
+
+          # Use clean un-overlayed Cliffs7P base DTB extracted directly from stock vendor_boot_a.img
+          # (NOT already-overlayed /sys/firmware/fdt!) and patch /reserved-memory/splash_region
+          # identically to Allenwdk/UniXNU-uke board.toml.
+          cp -v overlay/Resources/DTBs/uke-cliffs7p-base.dtb build-mu-silicium/Resources/DTBs/uke.dtb
+          DTB=build-mu-silicium/Resources/DTBs/uke.dtb
+          if ! fdtget -l "$DTB" /reserved-memory/splash_region >/dev/null 2>&1; then
+            fdtput -c -p "$DTB" /reserved-memory/splash_region
+          fi
+          fdtput -t s "$DTB" /reserved-memory/splash_region label cont_splash_region
+          fdtput -t x "$DTB" /reserved-memory/splash_region reg 0x0 0xe3940000 0x0 0x2b00000
+          echo "Verified patched Cliffs7P base DTB:"
+          fdtget -t s "$DTB" /reserved-memory/splash_region label
+          fdtget -t x "$DTB" /reserved-memory/splash_region reg
+          ls -lh "$DTB"
+
           rm -rf build-mu-silicium/Platforms/Xiaomi/ukePkg
           cp -rv overlay/Platforms/Xiaomi/ukePkg build-mu-silicium/Platforms/Xiaomi/ukePkg
           rm -rf build-mu-silicium/Silicium-ACPI/Platforms/Xiaomi/uke
@@ -105,50 +124,73 @@ jobs:
           fi
           ls -lh DSDT.aml
 
-      - name: Build & Binary-Verify DEBUG + RELEASE Mu-uke images
+      - name: Build & Binary-Verify PURE (UKE_VENDOR_HW=0) + FULL (UKE_VENDOR_HW=1) Mu-uke images
         working-directory: build-mu-silicium
         run: |
           mkdir -p out-final
           : > empty_ramdisk
-          for TARGET in DEBUG RELEASE; do
-            echo "=== Building uke ($TARGET) ==="
+
+          build_variant() {
+            local VARIANT="$1"
+            local VENDOR_HW="$2"
+            local TARGET="$3"
+            echo "================================================================"
+            echo "=== Building uke ${VARIANT}-${TARGET} (UKE_VENDOR_HW=${VENDOR_HW}) ==="
+            echo "================================================================"
+            sed -i -E "s/^(\s*UKE_VENDOR_HW\s*=\s*)[01]/\1${VENDOR_HW}/" Platforms/Xiaomi/ukePkg/uke.dsc
+            grep -n "UKE_VENDOR_HW" Platforms/Xiaomi/ukePkg/uke.dsc
             python3 build_uefi.py -d uke -r "$TARGET"
 
-            # Mandatory binary assertions: prove BootShim _Payload offset, ARM64 header,
-            # cache-flush opcodes, and SPSel=#1 opcode BEFORE accepting the build!
-            python3 - "$TARGET" <<'PY'
+            python3 - "${VARIANT}-${TARGET}" "$TARGET" <<'PY'
           import struct, sys
           from pathlib import Path
-          target = sys.argv[1]
+          label, target = sys.argv[1], sys.argv[2]
           shim = Path("BootShim/BootShim.bin").read_bytes()
           fd   = Path(f"Build/ukePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd").read_bytes()
           assert len(fd) == 0x300000, f"FD size {len(fd):#x} != 0x300000"
           assert shim[56:60] == b"ARM\x64", "BootShim missing ARM64 magic"
           base, img_size = struct.unpack_from("<QQ", shim, 8)
           assert base == 0xA7100000, f"text_offset {base:#x} != 0xA7100000"
-          assert img_size == len(shim) + len(fd), f"image_size {img_size:#x} != {len(shim)+len(fd):#x} (missing _Payload label!)"
+          assert img_size == len(shim) + len(fd), f"image_size {img_size:#x} != {len(shim)+len(fd):#x}"
           adr = struct.unpack_from("<I", shim, 0)[0]
           payload_off = (((adr >> 5) & 0x7FFFF) << 2) | ((adr >> 29) & 3)
           assert payload_off == len(shim), f"adr x1, _Payload offset {payload_off:#x} != shimLen {len(shim):#x}"
           assert b"\x28\x7a\x0b\xd5" in shim, "BootShim missing dc cvac, x8"
           assert b"\x1f\x75\x08\xd5" in shim, "BootShim missing ic iallu"
           assert b"\xbf\x41\x00\xd5" in fd,   "SILICIUM_UEFI.fd missing msr SPSel, #1"
-          print(f"[VERIFIED {target}] BootShim len={len(shim):#x} _Payload={payload_off:#x} img_size={img_size:#x} dc_cvac=OK ic_iallu=OK SPSel=OK")
+          print(f"[VERIFIED {label}] BootShim len={len(shim):#x} _Payload={payload_off:#x} img_size={img_size:#x} dc_cvac=OK ic_iallu=OK SPSel=OK")
           PY
 
-            # Package clean Android v4 image (gzip(BootShim+FD)+uke.dtb, ramdiskSize=0)
             python3 Resources/Scripts/mkbootimg.py \
               --kernel "Build/ukePkg/uke-kernel" \
               --ramdisk empty_ramdisk \
               --header_version 4 \
-              -o "out-final/Mu-uke-windows-${TARGET}.img"
-            cp "Build/ukePkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd" "out-final/SILICIUM_UEFI-${TARGET}.fd"
-          done
+              -o "out-final/Mu-uke-${VARIANT}-${TARGET}.img"
+            cp "Build/ukePkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd" "out-final/SILICIUM_UEFI-${VARIANT}-${TARGET}.fd"
+          }
+
+          # 1. PURE-DEBUG: 100% Allenwdk/uefi-uke hardware-proven stack (no Qcom binary DXEs) + live screen logs
+          build_variant "PURE" 0 "DEBUG"
+          # 2. FULL-DEBUG: Adds all 8 patched Palawan Qcom DXEs (UFS + USB Mass Storage + Buttons) on same fixed base
+          build_variant "FULL" 1 "DEBUG"
+          # 3. PURE-RELEASE: Clean 3200x2136 UEFI menu with zero debug spam
+          build_variant "PURE" 0 "RELEASE"
           ls -lh out-final/
 
-      - name: Upload FINAL binary-verified Mu-uke UEFI artifacts
+      - name: Run live Unicorn AArch64 CPU simulation on built v2 Cliffs7P images
+        run: |
+          set -o pipefail
+          python3 sim/sm7675_uefi_sim.py \
+            build-mu-silicium/out-final/Mu-uke-PURE-DEBUG.img \
+            build-mu-silicium/out-final/Mu-uke-FULL-DEBUG.img \
+            build-mu-silicium/out-final/Mu-uke-PURE-RELEASE.img \
+            --out-dir build-mu-silicium/out-final/sim \
+            --max-insns 2000000000 \
+            --timeout 40 | tee build-mu-silicium/out-final/sim_report.txt
+
+      - name: Upload v2 Cliffs7P binary+CPU-verified Mu-uke UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: uke-uefi-FINAL-verified
+          name: uke-uefi-v2-cliffs7p-verified
           path: build-mu-silicium/out-final/*
           compression-level: 9
