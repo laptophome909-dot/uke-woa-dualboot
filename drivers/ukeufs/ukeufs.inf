@@ -1,0 +1,53 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGUID   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = ukeufs.cat
+DriverVer   = 11/27/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+ukeufs.sys = 1
+
+[Manufacturer]
+%MfgName% = UkeUfsModels,NTARM64
+
+[UkeUfsModels.NTARM64]
+%UkeUfs.DeviceDesc% = UkeUfs_Install, ACPI\UKE0001
+
+[UkeUfs_Install]
+CopyFiles = UkeUfs_CopyFiles
+
+[UkeUfs_CopyFiles]
+ukeufs.sys,,,0x100
+
+[UkeUfs_Install.Services]
+AddService = ukeufs, 0x00000002, UkeUfs_Service_Inst
+
+[UkeUfs_Service_Inst]
+DisplayName    = %UkeUfs.ServiceDesc%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+LoadOrderGroup = SCSI miniport
+ServiceBinary  = %12%\ukeufs.sys
+AddReg         = UkeUfs_Storport_Reg
+
+[UkeUfs_Storport_Reg]
+HKR, "Parameters", "BusType", 0x00010001, 0x00000013
+HKR, "Parameters", "IoTimeoutValue", 0x00010001, 0x0000001E
+HKR, "Parameters\PnpInterface", "0", 0x00010001, 1
+
+[Strings]
+ProviderName        = "UKE WOA Bringup"
+MfgName             = "Xiaomi Pad 7 (SM7675) Open UFS"
+DiskName            = "UKE SM7675 UFS Driver Disk"
+UkeUfs.DeviceDesc   = "Xiaomi Pad 7 (SM7675) Warm-Takeover UFSHCI Controller"
+UkeUfs.ServiceDesc  = "UKE SM7675 UFSHCI Storport Miniport"
