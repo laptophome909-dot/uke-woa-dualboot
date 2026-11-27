@@ -5,7 +5,12 @@
  * ACPI _HID: UKE0001
  */
 
+#include <miniport.h>
 #include <storport.h>
+
+#ifndef SCSISTAT_GOOD
+#define SCSISTAT_GOOD 0x00
+#endif
 
 #ifdef __clang__
 #define UKE_MB() __sync_synchronize()
