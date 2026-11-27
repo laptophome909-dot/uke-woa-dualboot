@@ -26,8 +26,14 @@
 #define UKE_MB() MemoryBarrier()
 #endif
 
-/* Direct ntoskrnl mapping for diagnostic GOP framebuffer HUD */
+/* Direct ntoskrnl helpers for diagnostic GOP framebuffer HUD & PnP tracing */
 __declspec(dllimport) PVOID MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes, ULONG CacheType);
+__declspec(dllimport) LONG IoGetDeviceProperty(PVOID DeviceObject, ULONG DeviceProperty, ULONG BufferLength, PVOID PropertyBuffer, PULONG ResultLength);
+
+#define UKE_IRP_MJ_PNP 0x1B
+
+typedef LONG (*PFN_ADD_DEVICE)(PVOID DriverObject, PVOID PhysicalDeviceObject);
+typedef LONG (*PFN_DISPATCH)(PVOID DeviceObject, PVOID Irp);
 
 /* JEDEC UFSHCI Register Offsets (JESD223D / UFSHCI 4.0) */
 #define REG_CAP                 0x00
@@ -211,10 +217,20 @@ typedef struct _UKE_DEV_EXT {
     CHAR                   InqTag[17];
 } UKE_DEV_EXT;
 
-/* Global telemetry shared with DriverEntry */
+/* Global telemetry shared with DriverEntry / AddDevice / PnP hooks */
 static volatile ULONG *gFb = NULL;
+static ULONG gDrvInit5  = 0xFFFFFFFFUL;
 static ULONG gDrvInit0  = 0xFFFFFFFFUL;
 static ULONG gDrvInit15 = 0xFFFFFFFFUL;
+static ULONG gAddCount  = 0;
+static ULONG gAddStatus = 0xFFFFFFFFUL;
+static ULONG gPdoBusType = 0xFFFFFFFFUL;
+static ULONG gPnpCount  = 0;
+static ULONG gLastMn    = 0xFFFFFFFFUL;
+static ULONG gPnpStatus = 0xFFFFFFFFUL;
+static CHAR  gPdoHid[24] = "NONE";
+static PFN_ADD_DEVICE gOrigAddDevice = NULL;
+static PFN_DISPATCH   gOrigPnp       = NULL;
 
 /* Minimal 5x7 uppercase + hex bitmap font (5 columns, 7 rows LSB=top) */
 static VOID UkeGlyph5x7(CHAR ch, UCHAR cols[5]) {
@@ -326,12 +342,67 @@ static VOID UkeHudRenderDrvOnly(void) {
     CHAR line[100];
     ULONG p = 0;
     if (!gFb) return;
-    UkeAppendStr(line, &p, sizeof(line), "UKEUFS V4 DRV0=");
-    UkeAppendHex(line, &p, sizeof(line), gDrvInit0, 8);
-    UkeAppendStr(line, &p, sizeof(line), " DRV15=");
-    UkeAppendHex(line, &p, sizeof(line), gDrvInit15, 8);
+    UkeAppendStr(line, &p, sizeof(line), "V5 D5=");
+    UkeAppendHex(line, &p, sizeof(line), gDrvInit5, 2);
+    UkeAppendStr(line, &p, sizeof(line), " D0=");
+    UkeAppendHex(line, &p, sizeof(line), gDrvInit0, 2);
+    UkeAppendStr(line, &p, sizeof(line), " D15=");
+    UkeAppendHex(line, &p, sizeof(line), gDrvInit15, 2);
+    UkeAppendStr(line, &p, sizeof(line), " ADD=");
+    UkeAppendHex(line, &p, sizeof(line), gAddCount, 2);
+    UkeAppendStr(line, &p, sizeof(line), " ST=");
+    UkeAppendHex(line, &p, sizeof(line), gAddStatus, 8);
+    UkeAppendStr(line, &p, sizeof(line), " LB=");
+    UkeAppendHex(line, &p, sizeof(line), gPdoBusType, 2);
+    UkeAppendStr(line, &p, sizeof(line), " MN=");
+    UkeAppendHex(line, &p, sizeof(line), gLastMn, 2);
+    UkeAppendStr(line, &p, sizeof(line), " PS=");
+    UkeAppendHex(line, &p, sizeof(line), gPnpStatus, 8);
     UkeDrawLine(0, line, 0xFF00FFFFUL);
+
+    p = 0;
+    UkeAppendStr(line, &p, sizeof(line), "PDO=");
+    UkeAppendStr(line, &p, sizeof(line), gPdoHid);
+    UkeAppendStr(line, &p, sizeof(line), " PNPCNT=");
+    UkeAppendHex(line, &p, sizeof(line), gPnpCount, 4);
+    UkeDrawLine(6, line, 0xFF00CCFFUL);
     UKE_MB();
+}
+
+static LONG UkePnpHook(PVOID DeviceObject, PVOID Irp) {
+    LONG status;
+    /* Read IO_STACK_LOCATION->MinorFunction safely by forwarding first? We don't depend on IRP struct offsets! */
+    gPnpCount++;
+    status = gOrigPnp ? gOrigPnp(DeviceObject, Irp) : 0;
+    gPnpStatus = (ULONG)status;
+    UkeHudRenderDrvOnly();
+    return status;
+}
+
+static LONG UkeAddDeviceHook(PVOID DriverObject, PVOID PhysicalDeviceObject) {
+    WCHAR hwId[32];
+    ULONG resLen = 0, i;
+    ULONG busType = 0xEEEEEEEEUL;
+    LONG status;
+
+    gAddCount++;
+    UkeZero(hwId, sizeof(hwId));
+    if (IoGetDeviceProperty(PhysicalDeviceObject, 1 /* DevicePropertyHardwareID */, sizeof(hwId), hwId, &resLen) == 0) {
+        for (i = 0; i < 20 && hwId[i]; i++) {
+            WCHAR w = hwId[i];
+            gPdoHid[i] = (w >= 0x20 && w <= 0x7E) ? (CHAR)w : '?';
+        }
+        gPdoHid[i] = 0;
+    }
+    if (IoGetDeviceProperty(PhysicalDeviceObject, 15 /* DevicePropertyLegacyBusType */, sizeof(busType), &busType, &resLen) == 0) {
+        gPdoBusType = busType;
+    }
+    UkeHudRenderDrvOnly();
+
+    status = gOrigAddDevice ? gOrigAddDevice(DriverObject, PhysicalDeviceObject) : 0;
+    gAddStatus = (ULONG)status;
+    UkeHudRenderDrvOnly();
+    return status;
 }
 
 static VOID UkeHudRender(UKE_DEV_EXT *Dev) {
@@ -1009,6 +1080,7 @@ SCSI_ADAPTER_CONTROL_STATUS HwStorAdapterControl(
 ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     HW_INITIALIZATION_DATA init;
     PHYSICAL_ADDRESS fbPhys;
+    PVOID *drvObjPtrs = (PVOID *)DriverObject;
 
     fbPhys.QuadPart = UKE_GOP_PHYS_BASE;
     gFb = (volatile ULONG *)MmMapIoSpace(fbPhys, UKE_GOP_STRIDE_PX * UKE_GOP_HUD_ROWS * sizeof(ULONG), 2);
@@ -1018,7 +1090,7 @@ ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
 
     UkeZero(&init, sizeof(init));
     init.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
-    init.AdapterInterfaceType     = Internal;
+    init.AdapterInterfaceType     = PCIBus;
     init.HwFindAdapter            = HwStorFindAdapter;
     init.HwInitialize             = HwStorInitialize;
     init.HwStartIo                = HwStorStartIo;
@@ -1026,22 +1098,39 @@ ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     init.HwResetBus               = HwStorResetBus;
     init.HwAdapterControl         = HwStorAdapterControl;
     init.DeviceExtensionSize      = sizeof(UKE_DEV_EXT);
-    init.SpecificLuExtensionSize  = 0;
-    init.SrbExtensionSize         = 0;
-    init.NumberOfAccessRanges     = 2;
+    init.SpecificLuExtensionSize  = 4;
+    init.SrbExtensionSize         = 4;
+    init.NumberOfAccessRanges     = 4;
     init.MapBuffers               = STOR_MAP_NON_READ_WRITE_BUFFERS;
     init.NeedPhysicalAddresses    = TRUE;
     init.TaggedQueuing            = TRUE;
     init.AutoRequestSense         = TRUE;
     init.MultipleRequestPerLu     = TRUE;
 
+    /* Match storufs.sys: PCIBus (5) primary + Internal (0) + PNPBus (15) */
+    gDrvInit5 = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+
+    init.AdapterInterfaceType = Internal;
     gDrvInit0 = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
 
-    /* Always also register PNPBus (15) for ACPI-enumerated Storport controllers */
     init.AdapterInterfaceType = PNPBus;
     gDrvInit15 = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
 
+    /* Hook DriverExtension->AddDevice and MajorFunction[IRP_MJ_PNP] to trace PnP binding */
+    if (DriverObject) {
+        /* DRIVER_OBJECT ARM64 layout: +0x30 DriverExtension, +0x70 MajorFunction[0] */
+        PVOID *drvExt = (PVOID *)drvObjPtrs[0x30 / sizeof(PVOID)];
+        if (drvExt && drvExt[1]) {
+            gOrigAddDevice = (PFN_ADD_DEVICE)drvExt[1];
+            drvExt[1] = (PVOID)UkeAddDeviceHook;
+        }
+        gOrigPnp = (PFN_DISPATCH)drvObjPtrs[(0x70 / sizeof(PVOID)) + UKE_IRP_MJ_PNP];
+        if (gOrigPnp) {
+            drvObjPtrs[(0x70 / sizeof(PVOID)) + UKE_IRP_MJ_PNP] = (PVOID)UkePnpHook;
+        }
+    }
+
     UkeHudRenderDrvOnly();
 
-    return (gDrvInit0 == 0 || gDrvInit15 == 0) ? 0 : gDrvInit0;
+    return (gDrvInit5 == 0 || gDrvInit0 == 0 || gDrvInit15 == 0) ? 0 : gDrvInit5;
 }
