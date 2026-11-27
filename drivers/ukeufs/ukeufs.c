@@ -20,6 +20,7 @@
 
 #define REG_CAP                 0x00
 #define REG_VER                 0x08
+#define REG_AHIT                0x18
 #define REG_IS                  0x20
 #define REG_IE                  0x24
 #define REG_HCS                 0x30
@@ -34,13 +35,21 @@
 #define REG_UTMRLDBR            0x78
 #define REG_UTMRLCLR            0x7C
 #define REG_UTMRLRSR            0x80
+#define REG_UICCMD              0x90
+#define REG_UICCMDARG1          0x94
+#define REG_UICCMDARG2          0x98
+#define REG_UICCMDARG3          0x9C
 
 #define IS_UTRCS                (1UL << 0)
+#define IS_UCCS                 (1UL << 10)
 #define HCS_DP                  (1UL << 0)
 #define HCS_UTRLRDY             (1UL << 1)
+#define HCS_UCRDY               (1UL << 3)
 #define HCE_ENABLE              (1UL << 0)
 #define UTRLRSR_RUN             (1UL << 0)
 #define UTMRLRSR_RUN            (1UL << 0)
+#define UIC_DME_LINKSTARTUP     0x16UL
+#define UIC_DME_HIBERNATE_EXIT  0x17UL
 
 #define UTRD_CT_SCSI            (0x1UL << 28)
 #define UTRD_DD_NONE            (0x0UL << 25)
@@ -194,6 +203,23 @@ static BOOLEAN UkeWaitRegMask(UKE_DEV_EXT *Dev, ULONG Offset, ULONG Mask, ULONG 
     return FALSE;
 }
 
+static BOOLEAN UkeSendUicCmd(UKE_DEV_EXT *Dev, ULONG Cmd, ULONG Arg1, ULONG Arg2, ULONG Arg3) {
+    if (!UkeWaitRegMask(Dev, REG_HCS, HCS_UCRDY, HCS_UCRDY, 100)) {
+        return FALSE;
+    }
+    UfsWrite(Dev, REG_IS, IS_UCCS);
+    UfsWrite(Dev, REG_UICCMDARG1, Arg1);
+    UfsWrite(Dev, REG_UICCMDARG2, Arg2);
+    UfsWrite(Dev, REG_UICCMDARG3, Arg3);
+    UKE_MB();
+    UfsWrite(Dev, REG_UICCMD, Cmd);
+    if (!UkeWaitRegMask(Dev, REG_IS, IS_UCCS, IS_UCCS, 200)) {
+        return FALSE;
+    }
+    UfsWrite(Dev, REG_IS, IS_UCCS);
+    return ((UfsRead(Dev, REG_UICCMDARG2) & 0xFFUL) == 0);
+}
+
 static BOOLEAN UkeUfsWarmProgram(UKE_DEV_EXT *Dev) {
     ULONG cap, hce, hcs;
     ULONGLONG utrlPhys, utmrlPhys;
@@ -205,13 +231,21 @@ static BOOLEAN UkeUfsWarmProgram(UKE_DEV_EXT *Dev) {
     }
 
     hce = UfsRead(Dev, REG_HCE);
-    hcs = UfsRead(Dev, REG_HCS);
 
     if ((hce & HCE_ENABLE) == 0) {
         UfsWrite(Dev, REG_HCE, HCE_ENABLE);
         if (!UkeWaitRegMask(Dev, REG_HCE, HCE_ENABLE, HCE_ENABLE, 200)) {
             return FALSE;
         }
+    }
+
+    UfsWrite(Dev, REG_AHIT, 0);
+    (VOID)UkeSendUicCmd(Dev, UIC_DME_HIBERNATE_EXIT, 0, 0, 0);
+
+    hcs = UfsRead(Dev, REG_HCS);
+    if ((hcs & HCS_DP) == 0) {
+        (VOID)UkeSendUicCmd(Dev, UIC_DME_LINKSTARTUP, 0, 0, 0);
+        UkeWaitRegMask(Dev, REG_HCS, HCS_DP, HCS_DP, 200);
         hcs = UfsRead(Dev, REG_HCS);
     }
 
@@ -502,7 +536,7 @@ ULONG HwStorFindAdapter(
     ConfigInfo->Master                       = TRUE;
     ConfigInfo->CachesData                   = FALSE;
     ConfigInfo->AlignmentMask                = 0x3;
-    ConfigInfo->Dma64BitAddresses            = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
+    ConfigInfo->Dma64BitAddresses            = 0;
     ConfigInfo->MapBuffers                   = STOR_MAP_NON_READ_WRITE_BUFFERS;
     ConfigInfo->SynchronizationModel         = StorSynchronizeHalfDuplex;
     ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizeAll;
@@ -627,6 +661,7 @@ SCSI_ADAPTER_CONTROL_STATUS HwStorAdapterControl(
 
 ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     HW_INITIALIZATION_DATA init;
+    ULONG status;
 
     UkeZero(&init, sizeof(init));
     init.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
@@ -647,5 +682,10 @@ ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     init.AutoRequestSense         = TRUE;
     init.MultipleRequestPerLu     = TRUE;
 
-    return StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    status = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    if (status != 0) {
+        init.AdapterInterfaceType = PNPBus;
+        status = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    }
+    return status;
 }
