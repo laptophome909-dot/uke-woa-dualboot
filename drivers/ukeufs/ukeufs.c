@@ -211,6 +211,13 @@ typedef struct _UKE_DEV_EXT {
     ULONG                  LastOcs;
     ULONG                  LastResp;
     ULONG                  LastScsi;
+    ULONG                  LastTx;
+    ULONG                  LastSegLen;
+    ULONG                  LastLun;
+    ULONG                  LastXferLen;
+    ULONG                  LastSk;
+    ULONG                  LastAsc;
+    ULONG                  LastAscq;
     ULONG                  LastIs;
     ULONG                  LastDbr;
     ULONG                  HudTicks;
@@ -344,7 +351,7 @@ static VOID UkeHudRenderDrvOnly(void) {
     CHAR line[100];
     ULONG p = 0;
     if (!gFb) return;
-    UkeAppendStr(line, &p, sizeof(line), "V6 D5=");
+    UkeAppendStr(line, &p, sizeof(line), "V7 D5=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit5, 2);
     UkeAppendStr(line, &p, sizeof(line), " D17=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit17, 2);
@@ -365,7 +372,7 @@ static VOID UkeHudRenderDrvOnly(void) {
     UkeAppendHex(line, &p, sizeof(line), gPnpCount, 4);
     UkeAppendStr(line, &p, sizeof(line), " PS=");
     UkeAppendHex(line, &p, sizeof(line), gPnpStatus, 8);
-    UkeDrawLine(6, line, 0xFF00CCFFUL);
+    UkeDrawLine(7, line, 0xFF00CCFFUL);
     UKE_MB();
 }
 
@@ -481,13 +488,30 @@ static VOID UkeHudRender(UKE_DEV_EXT *Dev) {
     p = 0;
     UkeAppendStr(line, &p, sizeof(line), "OCS=");
     UkeAppendHex(line, &p, sizeof(line), Dev->LastOcs, 2);
+    UkeAppendStr(line, &p, sizeof(line), " TX=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastTx, 2);
     UkeAppendStr(line, &p, sizeof(line), " RSP=");
     UkeAppendHex(line, &p, sizeof(line), Dev->LastResp, 2);
     UkeAppendStr(line, &p, sizeof(line), " SCSI=");
     UkeAppendHex(line, &p, sizeof(line), Dev->LastScsi, 2);
+    UkeAppendStr(line, &p, sizeof(line), " LUN=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastLun, 2);
+    UkeAppendStr(line, &p, sizeof(line), " LEN=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastXferLen, 4);
+    UkeDrawLine(5, line, 0xFFFFAA00UL);
+
+    p = 0;
+    UkeAppendStr(line, &p, sizeof(line), "SK=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastSk, 2);
+    UkeAppendStr(line, &p, sizeof(line), " ASC=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastAsc, 2);
+    UkeAppendStr(line, &p, sizeof(line), " ASCQ=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastAscq, 2);
+    UkeAppendStr(line, &p, sizeof(line), " SEG=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastSegLen, 4);
     UkeAppendStr(line, &p, sizeof(line), " INQ=");
     UkeAppendStr(line, &p, sizeof(line), Dev->InqTag);
-    UkeDrawLine(5, line, 0xFFFFAA00UL);
+    UkeDrawLine(6, line, 0xFFFF88FFUL);
 
     UKE_MB();
 }
@@ -676,17 +700,20 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
     resp = (UPIU_RESPONSE *)(Dev->Dma->Ucd[Slot] + UKE_RESP_UPIU_OFF_BYTES);
     ocs  = utrd->Ocs & 0xFFUL;
 
-    Dev->LastOcs  = ocs;
-    Dev->LastResp = resp->Response;
-    Dev->LastScsi = resp->Status;
+    Dev->LastOcs    = ocs;
+    Dev->LastTx     = resp->TransactionType;
+    Dev->LastResp   = resp->Response;
+    Dev->LastScsi   = resp->Status;
+    Dev->LastSegLen = Swap16(resp->DataSegLenBe);
 
     if (ocs != UTRD_OCS_SUCCESS) {
         srb->SrbStatus = SRB_STATUS_ERROR;
-    } else if (resp->Response != UPIU_RESP_SUCCESS) {
+    } else if (resp->Response != UPIU_RESP_SUCCESS && resp->Status == SCSISTAT_GOOD) {
+        /* Target failure with no SCSI status */
         srb->SrbStatus = SRB_STATUS_ERROR;
     } else {
         srb->ScsiStatus = resp->Status;
-        if (resp->Status == SCSISTAT_GOOD) {
+        if (resp->Response == UPIU_RESP_SUCCESS && resp->Status == SCSISTAT_GOOD) {
             ULONG residual = Swap32(resp->ResidualCountBe);
             if ((resp->Flags & 0x20) && residual <= srb->DataTransferLength) {
                 srb->DataTransferLength -= residual;
@@ -704,15 +731,22 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
         } else {
             USHORT segLen = Swap16(resp->DataSegLenBe);
             srb->SrbStatus = SRB_STATUS_ERROR;
-            if (segLen >= 2 && srb->SenseInfoBuffer && srb->SenseInfoBufferLength > 0) {
+            if (segLen >= 2) {
                 USHORT senseLen = Swap16(resp->SenseDataLenBe);
                 ULONG copyLen = senseLen;
-                if (copyLen > srb->SenseInfoBufferLength) copyLen = srb->SenseInfoBufferLength;
-                if (copyLen > sizeof(resp->SenseData)) copyLen = sizeof(resp->SenseData);
-                if (copyLen > 0) {
-                    UkeCopy(srb->SenseInfoBuffer, resp->SenseData, copyLen);
-                    srb->SenseInfoBufferLength = (UCHAR)copyLen;
-                    srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
+                if (senseLen >= 14) {
+                    Dev->LastSk   = resp->SenseData[2] & 0x0F;
+                    Dev->LastAsc  = resp->SenseData[12];
+                    Dev->LastAscq = resp->SenseData[13];
+                }
+                if (srb->SenseInfoBuffer && srb->SenseInfoBufferLength > 0) {
+                    if (copyLen > srb->SenseInfoBufferLength) copyLen = srb->SenseInfoBufferLength;
+                    if (copyLen > sizeof(resp->SenseData)) copyLen = sizeof(resp->SenseData);
+                    if (copyLen > 0) {
+                        UkeCopy(srb->SenseInfoBuffer, resp->SenseData, copyLen);
+                        srb->SenseInfoBufferLength = (UCHAR)copyLen;
+                        srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
+                    }
                 }
             }
         }
@@ -773,7 +807,9 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
     USHORT prdtCount = 0;
 
     Dev->SubCount++;
-    Dev->LastCdb0 = Srb->Cdb[0];
+    Dev->LastCdb0    = Srb->Cdb[0];
+    Dev->LastLun     = Srb->Lun;
+    Dev->LastXferLen = Srb->DataTransferLength;
 
     if (!Dev->LinkReady) {
         Srb->SrbStatus = SRB_STATUS_NO_DEVICE;
