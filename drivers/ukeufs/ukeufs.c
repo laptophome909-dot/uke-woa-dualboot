@@ -222,9 +222,11 @@ static volatile ULONG *gFb = NULL;
 static ULONG gDrvInit5  = 0xFFFFFFFFUL;
 static ULONG gDrvInit0  = 0xFFFFFFFFUL;
 static ULONG gDrvInit15 = 0xFFFFFFFFUL;
+static ULONG gDrvInit17 = 0xFFFFFFFFUL;
 static ULONG gAddCount  = 0;
 static ULONG gAddStatus = 0xFFFFFFFFUL;
 static ULONG gPdoBusType = 0xFFFFFFFFUL;
+static ULONG gPdoBusGuid0 = 0xFFFFFFFFUL;
 static ULONG gPnpCount  = 0;
 static ULONG gLastMn    = 0xFFFFFFFFUL;
 static ULONG gPnpStatus = 0xFFFFFFFFUL;
@@ -342,29 +344,27 @@ static VOID UkeHudRenderDrvOnly(void) {
     CHAR line[100];
     ULONG p = 0;
     if (!gFb) return;
-    UkeAppendStr(line, &p, sizeof(line), "V5 D5=");
+    UkeAppendStr(line, &p, sizeof(line), "V6 D5=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit5, 2);
-    UkeAppendStr(line, &p, sizeof(line), " D0=");
-    UkeAppendHex(line, &p, sizeof(line), gDrvInit0, 2);
-    UkeAppendStr(line, &p, sizeof(line), " D15=");
-    UkeAppendHex(line, &p, sizeof(line), gDrvInit15, 2);
+    UkeAppendStr(line, &p, sizeof(line), " D17=");
+    UkeAppendHex(line, &p, sizeof(line), gDrvInit17, 2);
     UkeAppendStr(line, &p, sizeof(line), " ADD=");
     UkeAppendHex(line, &p, sizeof(line), gAddCount, 2);
     UkeAppendStr(line, &p, sizeof(line), " ST=");
     UkeAppendHex(line, &p, sizeof(line), gAddStatus, 8);
     UkeAppendStr(line, &p, sizeof(line), " LB=");
     UkeAppendHex(line, &p, sizeof(line), gPdoBusType, 2);
-    UkeAppendStr(line, &p, sizeof(line), " MN=");
-    UkeAppendHex(line, &p, sizeof(line), gLastMn, 2);
-    UkeAppendStr(line, &p, sizeof(line), " PS=");
-    UkeAppendHex(line, &p, sizeof(line), gPnpStatus, 8);
+    UkeAppendStr(line, &p, sizeof(line), " BG=");
+    UkeAppendHex(line, &p, sizeof(line), gPdoBusGuid0, 8);
     UkeDrawLine(0, line, 0xFF00FFFFUL);
 
     p = 0;
     UkeAppendStr(line, &p, sizeof(line), "PDO=");
     UkeAppendStr(line, &p, sizeof(line), gPdoHid);
-    UkeAppendStr(line, &p, sizeof(line), " PNPCNT=");
+    UkeAppendStr(line, &p, sizeof(line), " PNP=");
     UkeAppendHex(line, &p, sizeof(line), gPnpCount, 4);
+    UkeAppendStr(line, &p, sizeof(line), " PS=");
+    UkeAppendHex(line, &p, sizeof(line), gPnpStatus, 8);
     UkeDrawLine(6, line, 0xFF00CCFFUL);
     UKE_MB();
 }
@@ -382,22 +382,26 @@ static LONG UkePnpHook(PVOID DeviceObject, PVOID Irp) {
 }
 
 static LONG UkeAddDeviceHook(PVOID DriverObject, PVOID PhysicalDeviceObject) {
-    WCHAR hwId[32];
+    WCHAR hwId[256];
     ULONG resLen = 0, i;
     ULONG busType = 0xEEEEEEEEUL;
+    ULONG guidWords[4];
     LONG status;
 
     gAddCount++;
     UkeZero(hwId, sizeof(hwId));
     if (IoGetDeviceProperty(PhysicalDeviceObject, 1 /* DevicePropertyHardwareID */, sizeof(hwId), hwId, &resLen) == 0) {
-        for (i = 0; i < 20 && hwId[i]; i++) {
+        for (i = 0; i < 22 && hwId[i]; i++) {
             WCHAR w = hwId[i];
             gPdoHid[i] = (w >= 0x20 && w <= 0x7E) ? (CHAR)w : '?';
         }
         gPdoHid[i] = 0;
     }
-    if (IoGetDeviceProperty(PhysicalDeviceObject, 15 /* DevicePropertyLegacyBusType */, sizeof(busType), &busType, &resLen) == 0) {
+    if (IoGetDeviceProperty(PhysicalDeviceObject, 13 /* DevicePropertyLegacyBusType */, sizeof(busType), &busType, &resLen) == 0) {
         gPdoBusType = busType;
+    }
+    if (IoGetDeviceProperty(PhysicalDeviceObject, 12 /* DevicePropertyBusTypeGuid */, sizeof(guidWords), guidWords, &resLen) == 0) {
+        gPdoBusGuid0 = guidWords[0];
     }
     UkeHudRenderDrvOnly();
 
@@ -1108,8 +1112,13 @@ ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     init.TaggedQueuing            = TRUE;
     init.AutoRequestSense         = TRUE;
     init.MultipleRequestPerLu     = TRUE;
+    init.FeatureSupport           = 0x00080000UL; /* Storport wildcard BusType match */
 
-    /* Match storufs.sys: PCIBus (5) primary + Internal (0) + PNPBus (15) */
+    /* Register ACPIBus(17) + PCIBus(5) + Internal(0) + PNPBus(15) */
+    init.AdapterInterfaceType = (INTERFACE_TYPE)17;
+    gDrvInit17 = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+
+    init.AdapterInterfaceType = PCIBus;
     gDrvInit5 = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
 
     init.AdapterInterfaceType = Internal;
@@ -1134,5 +1143,5 @@ ULONG DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
 
     UkeHudRenderDrvOnly();
 
-    return (gDrvInit5 == 0 || gDrvInit0 == 0 || gDrvInit15 == 0) ? 0 : gDrvInit5;
+    return (gDrvInit17 == 0 || gDrvInit5 == 0 || gDrvInit0 == 0 || gDrvInit15 == 0) ? 0 : gDrvInit5;
 }
