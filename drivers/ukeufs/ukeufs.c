@@ -209,6 +209,7 @@ typedef struct _UKE_DEV_EXT {
     ULONG                  TurRes;
     ULONG                  SubCount;
     ULONG                  CmpCount;
+    ULONG                  ErrCount;
     ULONG                  LastCdb0;
     ULONG                  LastOcs;
     ULONG                  LastResp;
@@ -223,8 +224,12 @@ typedef struct _UKE_DEV_EXT {
     ULONG                  LastIs;
     ULONG                  LastDbr;
     ULONG                  HudTicks;
-    CHAR                   InqTag[17];
 } UKE_DEV_EXT;
+
+typedef struct _UKE_SLOT_CTX {
+    ULONG Slot;
+    PSCSI_REQUEST_BLOCK Srb;
+} UKE_SLOT_CTX;
 
 /* Global telemetry shared with DriverEntry / AddDevice / PnP hooks */
 static volatile ULONG *gFb = NULL;
@@ -353,7 +358,7 @@ static VOID UkeHudRenderDrvOnly(void) {
     CHAR line[100];
     ULONG p = 0;
     if (!gFb) return;
-    UkeAppendStr(line, &p, sizeof(line), "V8 D5=");
+    UkeAppendStr(line, &p, sizeof(line), "V9 D5=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit5, 2);
     UkeAppendStr(line, &p, sizeof(line), " D17=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit17, 2);
@@ -363,18 +368,7 @@ static VOID UkeHudRenderDrvOnly(void) {
     UkeAppendHex(line, &p, sizeof(line), gAddStatus, 8);
     UkeAppendStr(line, &p, sizeof(line), " LB=");
     UkeAppendHex(line, &p, sizeof(line), gPdoBusType, 2);
-    UkeAppendStr(line, &p, sizeof(line), " BG=");
-    UkeAppendHex(line, &p, sizeof(line), gPdoBusGuid0, 8);
     UkeDrawLine(0, line, 0xFF00FFFFUL);
-
-    p = 0;
-    UkeAppendStr(line, &p, sizeof(line), "PDO=");
-    UkeAppendStr(line, &p, sizeof(line), gPdoHid);
-    UkeAppendStr(line, &p, sizeof(line), " PNP=");
-    UkeAppendHex(line, &p, sizeof(line), gPnpCount, 4);
-    UkeAppendStr(line, &p, sizeof(line), " PS=");
-    UkeAppendHex(line, &p, sizeof(line), gPnpStatus, 8);
-    UkeDrawLine(7, line, 0xFF00CCFFUL);
     UKE_MB();
 }
 
@@ -507,10 +501,12 @@ static VOID UkeHudRender(UKE_DEV_EXT *Dev) {
     UkeAppendHex(line, &p, sizeof(line), Dev->LastAsc, 2);
     UkeAppendStr(line, &p, sizeof(line), " ASCQ=");
     UkeAppendHex(line, &p, sizeof(line), Dev->LastAscq, 2);
-    UkeAppendStr(line, &p, sizeof(line), " SEG=");
-    UkeAppendHex(line, &p, sizeof(line), Dev->LastSegLen, 4);
-    UkeAppendStr(line, &p, sizeof(line), " INQ=");
-    UkeAppendStr(line, &p, sizeof(line), Dev->InqTag);
+    UkeAppendStr(line, &p, sizeof(line), " ERR=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->ErrCount, 4);
+    UkeAppendStr(line, &p, sizeof(line), " ACT=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->ActiveMask, 2);
+    UkeAppendStr(line, &p, sizeof(line), " T=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->HudTicks, 4);
     UkeDrawLine(6, line, 0xFFFF88FFUL);
 
     UKE_MB();
@@ -767,9 +763,10 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
     Dev->LastSegLen = Swap16(resp->DataSegLenBe);
 
     if (ocs != UTRD_OCS_SUCCESS) {
+        Dev->ErrCount++;
         srb->SrbStatus = SRB_STATUS_ERROR;
     } else if (resp->Response != UPIU_RESP_SUCCESS && resp->Status == SCSISTAT_GOOD) {
-        /* Target failure with no SCSI status */
+        Dev->ErrCount++;
         srb->SrbStatus = SRB_STATUS_ERROR;
     } else {
         srb->ScsiStatus = resp->Status;
@@ -777,15 +774,6 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
             ULONG residual = Swap32(resp->ResidualCountBe);
             if ((resp->Flags & 0x20) && residual <= srb->DataTransferLength) {
                 srb->DataTransferLength -= residual;
-            }
-            if (srb->Cdb[0] == 0x12 && srb->DataBuffer && srb->DataTransferLength >= 24) {
-                const UCHAR *inq = (const UCHAR *)srb->DataBuffer;
-                ULONG k;
-                for (k = 0; k < 16; k++) {
-                    UCHAR ch = inq[8 + k];
-                    Dev->InqTag[k] = (ch >= 0x20 && ch <= 0x7E) ? (CHAR)ch : ' ';
-                }
-                Dev->InqTag[16] = 0;
             }
             srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
@@ -812,13 +800,11 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
         }
     }
 
-    if (Dev->CmpCount <= 4 || ocs != 0) {
-        UkeHudRender(Dev);
-    }
     StorPortNotification(RequestComplete, Dev, srb);
 }
 
-static ULONG UkeDrainCompleted(UKE_DEV_EXT *Dev) {
+/* Always called with InterruptLock held (from HwStorInterrupt or StorPortSynchronizeAccess) */
+static ULONG UkeDrainCompletedLocked(UKE_DEV_EXT *Dev) {
     ULONG dbr, done, slot, count = 0;
 
     Dev->LastIs  = UfsRead(Dev, REG_IS);
@@ -840,24 +826,113 @@ static ULONG UkeDrainCompleted(UKE_DEV_EXT *Dev) {
     return count;
 }
 
+static BOOLEAN UkeSyncDrain(PVOID DeviceExtension, PVOID Context) {
+    UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
+    UNREFERENCED_PARAMETER(Context);
+    UkeDrainCompletedLocked(Dev);
+    return TRUE;
+}
+
+static BOOLEAN UkeSyncAllocSlot(PVOID DeviceExtension, PVOID Context) {
+    UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
+    UKE_SLOT_CTX *ctx = (UKE_SLOT_CTX *)Context;
+    ULONG slot, freeMask;
+
+    UkeDrainCompletedLocked(Dev);
+
+    freeMask = (~Dev->ActiveMask) & ((Dev->NumSlots >= 32) ? 0xFFFFFFFFUL : ((1UL << Dev->NumSlots) - 1UL));
+    if (freeMask == 0) {
+        ctx->Slot = 0xFFFFFFFFUL;
+        return FALSE;
+    }
+    for (slot = 0; slot < Dev->NumSlots; slot++) {
+        if (freeMask & (1UL << slot)) break;
+    }
+    Dev->ActiveMask |= (1UL << slot);
+    ctx->Slot = slot;
+    return TRUE;
+}
+
+static BOOLEAN UkeSyncFreeSlot(PVOID DeviceExtension, PVOID Context) {
+    UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
+    UKE_SLOT_CTX *ctx = (UKE_SLOT_CTX *)Context;
+    if (ctx && ctx->Slot < Dev->NumSlots) {
+        Dev->ActiveMask &= ~(1UL << ctx->Slot);
+    }
+    return TRUE;
+}
+
+static BOOLEAN UkeSyncRingDoorbell(PVOID DeviceExtension, PVOID Context) {
+    UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
+    UKE_SLOT_CTX *ctx = (UKE_SLOT_CTX *)Context;
+
+    Dev->SlotSrb[ctx->Slot] = ctx->Srb;
+    UKE_MB();
+    UfsWrite(Dev, REG_UTRLDBR, (1UL << ctx->Slot));
+    Dev->SubCount++;
+    Dev->LastCdb0    = ctx->Srb->Cdb[0];
+    Dev->LastLun     = ctx->Srb->Lun;
+    Dev->LastXferLen = ctx->Srb->DataTransferLength;
+    return TRUE;
+}
+
+static BOOLEAN UkeSyncResetClear(PVOID DeviceExtension, PVOID Context) {
+    UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
+    ULONG slot;
+    UNREFERENCED_PARAMETER(Context);
+
+    for (slot = 0; slot < UKE_MAX_SLOTS; slot++) {
+        if (Dev->SlotSrb[slot]) {
+            PSCSI_REQUEST_BLOCK srb = Dev->SlotSrb[slot];
+            Dev->SlotSrb[slot] = NULL;
+            srb->SrbStatus = SRB_STATUS_BUS_RESET;
+            StorPortNotification(RequestComplete, Dev, srb);
+        }
+    }
+    Dev->ActiveMask = 0;
+    return UkeUfsWarmProgram(Dev);
+}
+
+static VOID UkeHudHeartbeat(UKE_DEV_EXT *Dev) {
+    CHAR line[100];
+    ULONG p = 0;
+    if (!gFb) return;
+    UkeAppendStr(line, &p, sizeof(line), "V9 SUB=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->SubCount, 4);
+    UkeAppendStr(line, &p, sizeof(line), " CMP=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->CmpCount, 4);
+    UkeAppendStr(line, &p, sizeof(line), " ACT=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->ActiveMask, 2);
+    UkeAppendStr(line, &p, sizeof(line), " DBR=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastDbr, 2);
+    UkeAppendStr(line, &p, sizeof(line), " ERR=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->ErrCount, 4);
+    UkeAppendStr(line, &p, sizeof(line), " CDB=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->LastCdb0, 2);
+    UkeAppendStr(line, &p, sizeof(line), " T=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->HudTicks, 4);
+    UkeDrawLine(0, line, 0xFF00FF00UL);
+    UKE_MB();
+}
+
 static VOID UkeTimerTick(PVOID DeviceExtension) {
     UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
-    UkeDrainCompleted(Dev);
+    StorPortSynchronizeAccess(Dev, UkeSyncDrain, NULL);
     Dev->HudTicks++;
 
     if (Dev->ActiveMask != 0) {
-        if ((Dev->HudTicks % 100) == 0) {
-            UkeHudRender(Dev);
+        if ((Dev->HudTicks % 200) == 0) {
+            UkeHudHeartbeat(Dev);
         }
         StorPortNotification(RequestTimerCall, Dev, UkeTimerTick, 1000);
-    } else if (Dev->HudTicks < 300) {
-        UkeHudRender(Dev);
-        StorPortNotification(RequestTimerCall, Dev, UkeTimerTick, 100000);
+    } else {
+        UkeHudHeartbeat(Dev);
+        StorPortNotification(RequestTimerCall, Dev, UkeTimerTick, 250000);
     }
 }
 
 static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
-    ULONG slot, freeMask;
+    UKE_SLOT_CTX ctx;
     UTP_TRANSFER_REQ_DESC *utrd;
     UPIU_COMMAND *cmd;
     UFSHCI_PRDT_ENTRY *prdt;
@@ -865,11 +940,6 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
     ULONG dd = UTRD_DD_NONE;
     UCHAR upiuFlags = 0;
     USHORT prdtCount = 0;
-
-    Dev->SubCount++;
-    Dev->LastCdb0    = Srb->Cdb[0];
-    Dev->LastLun     = Srb->Lun;
-    Dev->LastXferLen = Srb->DataTransferLength;
 
     if (!Dev->LinkReady) {
         Srb->SrbStatus = SRB_STATUS_NO_DEVICE;
@@ -889,22 +959,17 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
         return TRUE;
     }
 
-    UkeDrainCompleted(Dev);
-
-    freeMask = (~Dev->ActiveMask) & ((Dev->NumSlots >= 32) ? 0xFFFFFFFFUL : ((1UL << Dev->NumSlots) - 1UL));
-    if (freeMask == 0) {
+    ctx.Slot = 0xFFFFFFFFUL;
+    ctx.Srb  = Srb;
+    if (!StorPortSynchronizeAccess(Dev, UkeSyncAllocSlot, &ctx) || ctx.Slot >= Dev->NumSlots) {
         Srb->SrbStatus = SRB_STATUS_BUSY;
         StorPortNotification(RequestComplete, Dev, Srb);
         return TRUE;
     }
 
-    for (slot = 0; slot < Dev->NumSlots; slot++) {
-        if (freeMask & (1UL << slot)) break;
-    }
-
-    utrd = &Dev->Dma->Utrl[slot];
-    cmd  = (UPIU_COMMAND *)(Dev->Dma->Ucd[slot]);
-    prdt = (UFSHCI_PRDT_ENTRY *)(Dev->Dma->Ucd[slot] + UKE_PRDT_OFF_BYTES);
+    utrd = &Dev->Dma->Utrl[ctx.Slot];
+    cmd  = (UPIU_COMMAND *)(Dev->Dma->Ucd[ctx.Slot]);
+    prdt = (UFSHCI_PRDT_ENTRY *)(Dev->Dma->Ucd[ctx.Slot] + UKE_PRDT_OFF_BYTES);
 
     UkeZero(utrd, sizeof(UTP_TRANSFER_REQ_DESC));
     UkeZero(cmd, UKE_RESP_UPIU_OFF_BYTES + 64);
@@ -913,6 +978,7 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
         PSTOR_SCATTER_GATHER_LIST sg = StorPortGetScatterGatherList(Dev, Srb);
         ULONG i;
         if (!sg || sg->NumberOfElements == 0 || sg->NumberOfElements > UKE_MAX_PRDT) {
+            StorPortSynchronizeAccess(Dev, UkeSyncFreeSlot, &ctx);
             Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
             StorPortNotification(RequestComplete, Dev, Srb);
             return TRUE;
@@ -942,14 +1008,14 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
     cmd->TransactionType  = UPIU_TX_COMMAND;
     cmd->Flags            = upiuFlags;
     cmd->Lun              = Srb->Lun;
-    cmd->TaskTag          = (UCHAR)slot;
+    cmd->TaskTag          = (UCHAR)ctx.Slot;
     cmd->CmdSetType       = 0;
     cmd->ExpDataXferLenBe = Swap32(Srb->DataTransferLength);
     UkeCopy(cmd->Cdb, Srb->Cdb, Srb->CdbLength);
 
     ucdPhys = (ULONGLONG)Dev->DmaPhys.QuadPart +
               FIELD_OFFSET(UKE_DMA_BLOCK, Ucd) +
-              ((ULONGLONG)slot * UKE_UCD_SIZE);
+              ((ULONGLONG)ctx.Slot * UKE_UCD_SIZE);
 
     utrd->HeaderDw0       = UTRD_CT_SCSI | dd;
     utrd->Ocs             = UTRD_OCS_INVALID;
@@ -960,15 +1026,9 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
     utrd->PrdtOffset      = (USHORT)(UKE_PRDT_OFF_BYTES / 4);
     utrd->PrdtLength      = prdtCount;
 
-    Dev->SlotSrb[slot] = Srb;
-    Dev->ActiveMask   |= (1UL << slot);
-
-    UKE_MB();
-    UfsWrite(Dev, REG_UTRLDBR, (1UL << slot));
+    StorPortSynchronizeAccess(Dev, UkeSyncRingDoorbell, &ctx);
 
     if (Dev->SubCount <= 2) {
-        Dev->LastDbr = UfsRead(Dev, REG_UTRLDBR);
-        Dev->LastIs  = UfsRead(Dev, REG_IS);
         UkeHudRender(Dev);
     }
 
@@ -1123,26 +1183,15 @@ BOOLEAN HwStorInterrupt(PVOID DeviceExtension) {
 
     UfsWrite(Dev, REG_IS, is);
     if (is & IS_UTRCS) {
-        UkeDrainCompleted(Dev);
+        UkeDrainCompletedLocked(Dev);
     }
     return TRUE;
 }
 
 BOOLEAN HwStorResetBus(PVOID DeviceExtension, ULONG PathId) {
     UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
-    ULONG slot;
     UNREFERENCED_PARAMETER(PathId);
-
-    for (slot = 0; slot < UKE_MAX_SLOTS; slot++) {
-        if (Dev->SlotSrb[slot]) {
-            PSCSI_REQUEST_BLOCK srb = Dev->SlotSrb[slot];
-            Dev->SlotSrb[slot] = NULL;
-            srb->SrbStatus = SRB_STATUS_BUS_RESET;
-            StorPortNotification(RequestComplete, Dev, srb);
-        }
-    }
-    Dev->ActiveMask = 0;
-    return UkeUfsWarmProgram(Dev);
+    return StorPortSynchronizeAccess(Dev, UkeSyncResetClear, NULL);
 }
 
 SCSI_ADAPTER_CONTROL_STATUS HwStorAdapterControl(
