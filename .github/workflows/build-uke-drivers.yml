@@ -32,6 +32,7 @@ jobs:
             Invoke-WebRequest -Uri $url -OutFile $out
             Expand-Archive -Path $out -DestinationPath "wdk-pkgs\$pkg" -Force
           }
+          Get-ChildItem "wdk-pkgs" -Directory | Select-Object Name
 
       - name: Compile ukeufs.sys (ARM64 kernel Storport miniport)
         shell: pwsh
@@ -39,21 +40,30 @@ jobs:
           $ErrorActionPreference = "Stop"
           $wdkArm  = (Resolve-Path "wdk-pkgs\Microsoft.Windows.WDK.ARM64\c").Path
           $sdkBase = (Resolve-Path "wdk-pkgs\Microsoft.Windows.SDK.CPP\c").Path
+          $sdkArm  = (Resolve-Path "wdk-pkgs\Microsoft.Windows.SDK.CPP.arm64\c").Path
 
           $incKm     = Get-ChildItem "$wdkArm\Include" -Filter "storport.h" -Recurse | Select-Object -First 1 -ExpandProperty DirectoryName
           $incKmCrt  = Join-Path $incKm "crt"
           $incShared = Get-ChildItem "$sdkBase\Include" -Filter "ntdef.h" -Recurse | Select-Object -First 1 -ExpandProperty DirectoryName
           $incUcrt   = Get-ChildItem "$sdkBase\Include" -Filter "stddef.h" -Recurse | Select-Object -First 1 -ExpandProperty DirectoryName
           $libKm     = Get-ChildItem "$wdkArm\Lib" -Filter "storport.lib" -Recurse | Where-Object { $_.FullName -match "arm64" } | Select-Object -First 1 -ExpandProperty DirectoryName
+          $libNtOs   = Get-ChildItem "$wdkArm\Lib" -Filter "ntoskrnl.lib" -Recurse | Where-Object { $_.FullName -match "arm64" } | Select-Object -First 1 -ExpandProperty FullName
 
-          Write-Host "incKm=$incKm incShared=$incShared libKm=$libKm"
-          if (-not $incKm -or -not $incShared -or -not $libKm) { throw "Missing WDK/SDK ARM64 paths" }
+          Write-Host "incKm     = $incKm"
+          Write-Host "incKmCrt  = $incKmCrt"
+          Write-Host "incShared = $incShared"
+          Write-Host "incUcrt   = $incUcrt"
+          Write-Host "libKm     = $libKm"
+          Write-Host "libNtOs   = $libNtOs"
+          if (-not $incKm -or -not $incShared -or -not $libKm -or -not $libNtOs) { throw "Failed to resolve WDK/SDK ARM64 include or lib paths!" }
 
           New-Item -ItemType Directory -Force -Path out-driver | Out-Null
+
           $clangCl = (Get-Command clang-cl -ErrorAction SilentlyContinue).Source
           $lldLink = (Get-Command lld-link -ErrorAction SilentlyContinue).Source
           if (-not $clangCl) { $clangCl = "C:\Program Files\LLVM\bin\clang-cl.exe" }
           if (-not $lldLink) { $lldLink = "C:\Program Files\LLVM\bin\lld-link.exe" }
+          Write-Host "Using clang-cl=$clangCl lld-link=$lldLink"
 
           $incArgs = @("/I$incKm", "/I$incShared")
           if (Test-Path $incKmCrt) { $incArgs += "/I$incKmCrt" }
@@ -68,7 +78,7 @@ jobs:
             @incArgs `
             /Fo"out-driver\ukeufs.obj" `
             "drivers\ukeufs\ukeufs.c"
-          if ($LASTEXITCODE -ne 0) { throw "clang-cl failed ($LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compilation failed ($LASTEXITCODE)" }
 
           & $lldLink `
             /MACHINE:ARM64 `
@@ -80,35 +90,44 @@ jobs:
             /OPT:REF /OPT:ICF `
             /OUT:"out-driver\ukeufs.sys" `
             "out-driver\ukeufs.obj" `
-            "$libKm\storport.lib"
+            "$libKm\storport.lib" `
+            "$libNtOs"
           if ($LASTEXITCODE -ne 0) { throw "lld-link failed ($LASTEXITCODE)" }
 
           Copy-Item "drivers\ukeufs\ukeufs.inf" "out-driver\ukeufs.inf" -Force
           Remove-Item "out-driver\ukeufs.obj" -Force
 
-      - name: Verify ARM64 PE header, generate catalog, and test-sign
+      - name: Verify ARM64 PE header, generate catalog, and test-sign driver package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # 1. Verify PE32+ ARM64 machine (0xAA64) & Native subsystem (1)
           $b = [IO.File]::ReadAllBytes("out-driver\ukeufs.sys")
           $peOff = [BitConverter]::ToInt32($b, 0x3C)
           $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
           $subsys  = [BitConverter]::ToUInt16($b, $peOff + 24 + 68)
           $dllChar = [BitConverter]::ToUInt16($b, $peOff + 24 + 70)
-          Write-Host ("PE Verify: Machine=0x{0:X4} Subsys={1} DllChar=0x{2:X4} Size={3}" -f $machine, $subsys, $dllChar, $b.Length)
-          if ($machine -ne 0xAA64 -or $subsys -ne 1) { throw "Invalid ARM64 NATIVE PE" }
+          Write-Host ("PE Verify: Machine=0x{0:X4} (expect AA64) Subsys={1} (expect 1=NATIVE) DllChar=0x{2:X4} (ForceIntegrity={3}) Size={4}" -f $machine, $subsys, $dllChar, (($dllChar -band 0x80) -ne 0), $b.Length)
+          if ($machine -ne 0xAA64) { throw "Not an ARM64 PE binary!" }
+          if ($subsys -ne 1) { throw "Not a NATIVE kernel driver!" }
 
+          # 2. Locate inf2cat.exe & signtool.exe from WDK x64 package
           $wdkX64 = (Resolve-Path "wdk-pkgs\Microsoft.Windows.WDK.x64\c").Path
           $inf2cat  = Get-ChildItem $wdkX64 -Filter "inf2cat.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
           $signtool = Get-ChildItem $wdkX64 -Filter "signtool.exe" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName }
+          Write-Host "inf2cat=$inf2cat"
+          Write-Host "signtool=$signtool"
 
           $outAbs = (Resolve-Path "out-driver").Path
           if ($inf2cat) {
             & $inf2cat "/driver:$outAbs" "/os:10_NI_ARM64" /uselocaltime
-            if ($LASTEXITCODE -ne 0) { & $inf2cat "/driver:$outAbs" "/os:10_VB_ARM64" /uselocaltime }
+            if ($LASTEXITCODE -ne 0) {
+              & $inf2cat "/driver:$outAbs" "/os:10_VB_ARM64" /uselocaltime
+            }
           }
 
+          # 3. Create test-signing certificate & sign ukeufs.sys + ukeufs.cat
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=UKE SM7675 WOA Test Signing" -CertStoreLocation "Cert:\CurrentUser\My" -HashAlgorithm SHA256 -KeyLength 2048 -NotAfter (Get-Date).AddYears(5)
           $pw = ConvertTo-SecureString -String "ukewoa" -Force -AsPlainText
           Export-PfxCertificate -Cert $cert -FilePath "out-driver\uke-test.pfx" -Password $pw | Out-Null
