@@ -369,6 +369,8 @@ static VOID UkeHudRenderDrvOnly(void) {
     UKE_MB();
 }
 
+static VOID UkeZero(PVOID Buf, ULONG Len);
+
 static LONG UkePnpHook(PVOID DeviceObject, PVOID Irp) {
     LONG status;
     /* Read IO_STACK_LOCATION->MinorFunction safely by forwarding first? We don't depend on IRP struct offsets! */
