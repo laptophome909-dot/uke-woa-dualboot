@@ -2,6 +2,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOMM ", "SM7675 ", 3)
 {
     Scope (\_SB)
     {
+        Name (PSUB, "MTP07675")
+        Name (EMUL, 0xFFFFFFFF)
+
         Device (CPU0) { Name (_HID, "ACPI0007") Name (_UID, 0) Method (_STA, 0, NotSerialized) { Return (0x0F) } }
         Device (CPU1) { Name (_HID, "ACPI0007") Name (_UID, 1) Method (_STA, 0, NotSerialized) { Return (0x0F) } }
         Device (CPU2) { Name (_HID, "ACPI0007") Name (_UID, 2) Method (_STA, 0, NotSerialized) { Return (0x0F) } }
@@ -13,17 +16,27 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOMM ", "SM7675 ", 3)
 
         Device (UFS0)
         {
-            Name (_HID, "UKE0001")
+            Alias (\_SB.EMUL, EMUL)
+
+            Name (_HID, "QCOM24A5")
+            Name (_CID, "CC_010901")
             Name (_UID, 0)
             Name (_CCA, 1)
 
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x01D84000, 0x00003000)
+                Memory32Fixed (ReadWrite, 0x01D84000, 0x0001C000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, ) { 0x129 }
             })
 
+            Method (_SUB, 0, NotSerialized) { Return (\_SB.PSUB) }
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
+
+            Device (DEV0)
+            {
+                Name (_ADR, 8)
+                Name (_RMV, 0)
+            }
         }
     }
 }
