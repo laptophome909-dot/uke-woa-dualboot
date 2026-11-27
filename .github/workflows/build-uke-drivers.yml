@@ -62,7 +62,7 @@ jobs:
           & $clangCl `
             --target=arm64-pc-windows-msvc `
             /c /kernel /GS- /O2 /W3 -fno-builtin `
-            -Wno-pragma-pack -Wno-unknown-pragmas -Wno-ignored-attributes -Wno-microsoft-anon-tag `
+            -Wno-pragma-pack -Wno-unknown-pragmas -Wno-ignored-attributes -Wno-microsoft-anon-tag -Wno-invalid-token-paste `
             /D_ARM64_=1 /DARM64=1 /D_WIN64=1 /DWINNT=1 /D_KERNEL_MODE=1 `
             /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 `
             @incArgs `
