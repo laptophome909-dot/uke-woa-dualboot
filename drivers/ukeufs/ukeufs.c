@@ -63,7 +63,9 @@
 #define UPIU_CMD_FLAG_WRITE     0x20
 #define UPIU_RESP_SUCCESS       0x00
 
-#define UKE_MAX_SLOTS           32
+#define UKE_MAX_SLOTS           8
+#define UKE_GOP_PHYS_BASE       0xE3940000ULL
+#define UKE_GOP_STRIDE_PX       3200UL
 #define UKE_MAX_TM_SLOTS        8
 #define UKE_MAX_LUNS            8
 #define UKE_MAX_PRDT            128
@@ -141,7 +143,7 @@ typedef struct _UPIU_RESPONSE {
 #pragma pack(pop)
 
 typedef struct _UKE_DMA_BLOCK {
-    UTP_TRANSFER_REQ_DESC Utrl[UKE_MAX_SLOTS];
+    UTP_TRANSFER_REQ_DESC Utrl[32];
     UTP_TASK_REQ_DESC     Utmrl[UKE_MAX_TM_SLOTS];
     UCHAR                 Pad[1024 - (UKE_MAX_TM_SLOTS * sizeof(UTP_TASK_REQ_DESC))];
     UCHAR                 Ucd[UKE_MAX_SLOTS][UKE_UCD_SIZE];
@@ -156,7 +158,18 @@ typedef struct _UKE_DEV_EXT {
     STOR_PHYSICAL_ADDRESS  DmaPhys;
     PSCSI_REQUEST_BLOCK    SlotSrb[UKE_MAX_SLOTS];
     BOOLEAN                LinkReady;
+    PULONG                 GopBase;
 } UKE_DEV_EXT;
+
+static VOID UkeHudBox(UKE_DEV_EXT *Dev, ULONG Index, ULONG BgraColor) {
+    ULONG x, y, x0;
+    if (!Dev->GopBase || Index > 12) return;
+    x0 = 40 + Index * 80;
+    for (y = 40; y < 100; y++)
+        for (x = x0; x < x0 + 60; x++)
+            Dev->GopBase[y * UKE_GOP_STRIDE_PX + x] = BgraColor;
+    UKE_MB();
+}
 
 static __inline ULONG Swap32(ULONG v) {
     return ((v & 0x000000FFUL) << 24) |
@@ -311,10 +324,14 @@ static VOID UkeCompleteSlot(UKE_DEV_EXT *Dev, ULONG Slot) {
     ocs  = utrd->Ocs & 0xFFUL;
 
     if (ocs != UTRD_OCS_SUCCESS) {
+        UkeHudBox(Dev, 5, 0xFFFF0000UL);
         srb->SrbStatus = SRB_STATUS_ERROR;
     } else if (resp->Response != UPIU_RESP_SUCCESS) {
+        UkeHudBox(Dev, 5, 0xFFFF8000UL);
         srb->SrbStatus = SRB_STATUS_ERROR;
     } else {
+        UkeHudBox(Dev, 4, 0xFF00FFFFUL);
+        if (srb->Cdb[0] == 0x28 || srb->Cdb[0] == 0x88) UkeHudBox(Dev, 5, 0xFFFFFFFFUL);
         srb->ScsiStatus = resp->Status;
         if (resp->Status == SCSISTAT_GOOD) {
             ULONG residual = Swap32(resp->ResidualCountBe);
@@ -474,6 +491,7 @@ static BOOLEAN UkeSubmitScsi(UKE_DEV_EXT *Dev, PSCSI_REQUEST_BLOCK Srb) {
 
     UKE_MB();
     UfsWrite(Dev, REG_UTRLDBR, (1UL << slot));
+    UkeHudBox(Dev, 3, 0xFF00FF00UL);
     return TRUE;
 }
 
@@ -498,6 +516,7 @@ ULONG HwStorFindAdapter(
     UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
     PACCESS_RANGE range;
     ULONG i, dmaLen = 0;
+    STOR_PHYSICAL_ADDRESS gopPhys;
 
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
@@ -506,6 +525,10 @@ ULONG HwStorFindAdapter(
 
     Dev->MmioBase = NULL;
     Dev->MmioLen  = 0;
+
+    gopPhys.QuadPart = (LONGLONG)UKE_GOP_PHYS_BASE;
+    Dev->GopBase = (PULONG)StorPortGetDeviceBase(Dev, Internal, 0, gopPhys, 3200UL * 120UL * 4UL, FALSE);
+    UkeHudBox(Dev, 0, 0xFFFF0000UL);
 
     for (i = 0; i < ConfigInfo->NumberOfAccessRanges; i++) {
         range = &((*ConfigInfo->AccessRanges)[i]);
@@ -547,16 +570,19 @@ ULONG HwStorFindAdapter(
     }
 
     Dev->DmaPhys = StorPortGetPhysicalAddress(Dev, NULL, Dev->Dma, &dmaLen);
-    if (Dev->DmaPhys.QuadPart == 0 || dmaLen < sizeof(UKE_DMA_BLOCK)) {
+    if (Dev->DmaPhys.QuadPart == 0) {
         return SP_RETURN_ERROR;
     }
 
+    UkeHudBox(Dev, 1, 0xFFFF8800UL);
     return SP_RETURN_FOUND;
 }
 
 BOOLEAN HwStorInitialize(PVOID DeviceExtension) {
     UKE_DEV_EXT *Dev = (UKE_DEV_EXT *)DeviceExtension;
-    return UkeUfsWarmProgram(Dev);
+    BOOLEAN ok = UkeUfsWarmProgram(Dev);
+    UkeHudBox(Dev, 2, ok ? 0xFFFFFF00UL : 0xFF0000FFUL);
+    return ok;
 }
 
 BOOLEAN HwStorStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
