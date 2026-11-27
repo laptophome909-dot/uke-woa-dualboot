@@ -1,10 +1,14 @@
+;
+; ukeufs.inf - Warm-Takeover JEDEC UFSHCI Storport Miniport Driver for Xiaomi Pad 7 (uke / SM7675)
+;
+
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = SCSIAdapter
 ClassGUID   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = ukeufs.cat
-DriverVer   = 11/27/2026,1.0.0.1
+DriverVer   = 11/27/2026,1.0.0.2
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -15,6 +19,9 @@ DefaultDestDir = 12
 
 [SourceDisksFiles]
 ukeufs.sys = 1
+
+[ControlFlags]
+BasicDriverOk = *
 
 [Manufacturer]
 %MfgName% = UkeUfsModels,NTARM64
@@ -33,10 +40,10 @@ AddService = ukeufs, 0x00000002, UkeUfs_Service_Inst
 
 [UkeUfs_Service_Inst]
 DisplayName    = %UkeUfs.ServiceDesc%
-ServiceType    = 1
-StartType      = 0
-ErrorControl   = 1
-LoadOrderGroup = SCSI miniport
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = SCSI Miniport
 ServiceBinary  = %12%\ukeufs.sys
 AddReg         = UkeUfs_Storport_Reg
 
@@ -44,8 +51,10 @@ AddReg         = UkeUfs_Storport_Reg
 HKR, "Parameters", "BusType", 0x00010001, 0x00000013
 HKR, "Parameters", "IoTimeoutValue", 0x00010001, 0x0000001E
 HKR, "Parameters\PnpInterface", "0", 0x00010001, 1
+HKR, "Parameters\PnpInterface", "1", 0x00010001, 1
 HKR, "Parameters\PnpInterface", "5", 0x00010001, 1
 HKR, "Parameters\PnpInterface", "15", 0x00010001, 1
+HKR, "Parameters\PnpInterface", "17", 0x00010001, 1
 
 [Strings]
 ProviderName        = "UKE WOA Bringup"
