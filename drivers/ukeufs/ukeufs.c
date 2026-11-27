@@ -205,6 +205,8 @@ typedef struct _UKE_DEV_EXT {
     ULONG                  PostHcs;
     ULONG                  PostUtrlRsr;
     ULONG                  UicRes;
+    ULONG                  SsuRes;
+    ULONG                  TurRes;
     ULONG                  SubCount;
     ULONG                  CmpCount;
     ULONG                  LastCdb0;
@@ -351,7 +353,7 @@ static VOID UkeHudRenderDrvOnly(void) {
     CHAR line[100];
     ULONG p = 0;
     if (!gFb) return;
-    UkeAppendStr(line, &p, sizeof(line), "V7 D5=");
+    UkeAppendStr(line, &p, sizeof(line), "V8 D5=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit5, 2);
     UkeAppendStr(line, &p, sizeof(line), " D17=");
     UkeAppendHex(line, &p, sizeof(line), gDrvInit17, 2);
@@ -460,14 +462,12 @@ static VOID UkeHudRender(UKE_DEV_EXT *Dev) {
     p = 0;
     UkeAppendStr(line, &p, sizeof(line), "WRM LINK=");
     UkeAppendHex(line, &p, sizeof(line), Dev->LinkReady ? 1 : 0, 1);
-    UkeAppendStr(line, &p, sizeof(line), " HCE=");
-    UkeAppendHex(line, &p, sizeof(line), Dev->PostHce, 2);
     UkeAppendStr(line, &p, sizeof(line), " HCS=");
     UkeAppendHex(line, &p, sizeof(line), Dev->PostHcs, 4);
-    UkeAppendStr(line, &p, sizeof(line), " RSR=");
-    UkeAppendHex(line, &p, sizeof(line), Dev->PostUtrlRsr, 2);
-    UkeAppendStr(line, &p, sizeof(line), " UIC=");
-    UkeAppendHex(line, &p, sizeof(line), Dev->UicRes, 4);
+    UkeAppendStr(line, &p, sizeof(line), " SSU=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->SsuRes, 6);
+    UkeAppendStr(line, &p, sizeof(line), " TUR=");
+    UkeAppendHex(line, &p, sizeof(line), Dev->TurRes, 6);
     UkeAppendStr(line, &p, sizeof(line), " D64=");
     UkeAppendHex(line, &p, sizeof(line), Dev->Used64Dma, 1);
     UkeDrawLine(3, line, Dev->LinkReady ? 0xFF00FF00UL : 0xFFFF4444UL);
@@ -581,6 +581,45 @@ static BOOLEAN UkeSendUicCmd(UKE_DEV_EXT *Dev, ULONG Cmd, ULONG Arg1, ULONG Arg2
     return (Dev->UicRes & 0xFFUL) == 0;
 }
 
+static ULONG UkeSyncNoDataCmd(UKE_DEV_EXT *Dev, UCHAR Lun, const UCHAR *Cdb, ULONG CdbLen, ULONG TimeoutMs) {
+    UTP_TRANSFER_REQ_DESC *utrd = &Dev->Dma->Utrl[0];
+    UPIU_COMMAND *cmd = (UPIU_COMMAND *)(Dev->Dma->Ucd[0]);
+    UPIU_RESPONSE *resp = (UPIU_RESPONSE *)(Dev->Dma->Ucd[0] + UKE_RESP_UPIU_OFF_BYTES);
+    ULONGLONG ucdPhys = (ULONGLONG)Dev->DmaPhys.QuadPart + FIELD_OFFSET(UKE_DMA_BLOCK, Ucd);
+    ULONG ocs;
+
+    UkeZero(utrd, sizeof(UTP_TRANSFER_REQ_DESC));
+    UkeZero(cmd, UKE_RESP_UPIU_OFF_BYTES + 64);
+
+    cmd->TransactionType  = UPIU_TX_COMMAND;
+    cmd->Flags            = 0;
+    cmd->Lun              = Lun;
+    cmd->TaskTag          = 0;
+    cmd->CmdSetType       = 0;
+    cmd->ExpDataXferLenBe = 0;
+    UkeCopy(cmd->Cdb, Cdb, CdbLen);
+
+    utrd->HeaderDw0       = UTRD_CT_SCSI | UTRD_DD_NONE;
+    utrd->Ocs             = UTRD_OCS_INVALID;
+    utrd->UcdBaseAddrLow  = (ULONG)(ucdPhys & 0xFFFFFF80ULL);
+    utrd->UcdBaseAddrHigh = (ULONG)(ucdPhys >> 32);
+    utrd->RespUpiuOffset  = (USHORT)(UKE_RESP_UPIU_OFF_BYTES / 4);
+    utrd->RespUpiuLength  = (USHORT)(UKE_RESP_UPIU_LEN_BYTES / 4);
+    utrd->PrdtOffset      = (USHORT)(UKE_PRDT_OFF_BYTES / 4);
+    utrd->PrdtLength      = 0;
+
+    UfsWrite(Dev, REG_IS, 0xFFFFFFFFUL);
+    UKE_MB();
+    UfsWrite(Dev, REG_UTRLDBR, 1UL);
+
+    if (!UkeWaitRegMask(Dev, REG_UTRLDBR, 1UL, 0, TimeoutMs)) {
+        return 0xFFFFFFUL;
+    }
+    UKE_MB();
+    ocs = utrd->Ocs & 0xFFUL;
+    return (ocs << 16) | ((ULONG)resp->Response << 8) | (ULONG)resp->Status;
+}
+
 static BOOLEAN UkeUfsWarmProgram(UKE_DEV_EXT *Dev) {
     ULONG cap, hce, hcs;
     ULONGLONG utrlPhys, utmrlPhys;
@@ -668,6 +707,27 @@ static BOOLEAN UkeUfsWarmProgram(UKE_DEV_EXT *Dev) {
     UfsWrite(Dev, REG_UTRLRSR,  UTRLRSR_RUN);
     UfsWrite(Dev, REG_UTMRLRSR, UTMRLRSR_RUN);
     UkeWaitRegMask(Dev, REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY, 100);
+
+    /* Wake UFS Device W-LUN (0xD0) from UEFI ExitBootServices UFS-Sleep into UFS_ACTIVE_PWR_MODE (0x10) */
+    {
+        static const UCHAR ssuActiveCdb[6] = { 0x1B, 0x00, 0x00, 0x00, 0x10, 0x00 };
+        static const UCHAR turCdb[6]       = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        ULONG retry;
+
+        Dev->SsuRes = UkeSyncNoDataCmd(Dev, 0xD0, ssuActiveCdb, 6, 2000);
+        if (Dev->SsuRes != 0) {
+            StorPortStallExecution(50000);
+            Dev->SsuRes = UkeSyncNoDataCmd(Dev, 0xD0, ssuActiveCdb, 6, 2000);
+        }
+
+        for (retry = 0; retry < 10; retry++) {
+            Dev->TurRes = UkeSyncNoDataCmd(Dev, 0x00, turCdb, 6, 1000);
+            if (Dev->TurRes == 0) {
+                break;
+            }
+            StorPortStallExecution(50000);
+        }
+    }
 
     UfsWrite(Dev, REG_IS, 0xFFFFFFFFUL);
     UfsWrite(Dev, REG_IE, IS_UTRCS);
