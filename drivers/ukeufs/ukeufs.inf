@@ -44,6 +44,8 @@ AddReg         = UkeUfs_Storport_Reg
 HKR, "Parameters", "BusType", 0x00010001, 0x00000013
 HKR, "Parameters", "IoTimeoutValue", 0x00010001, 0x0000001E
 HKR, "Parameters\PnpInterface", "0", 0x00010001, 1
+HKR, "Parameters\PnpInterface", "5", 0x00010001, 1
+HKR, "Parameters\PnpInterface", "15", 0x00010001, 1
 
 [Strings]
 ProviderName        = "UKE WOA Bringup"
