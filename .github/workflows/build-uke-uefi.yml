@@ -12,11 +12,12 @@ on:
       dsdt_mode:
         description: "ACPI DSDT stage (stage2 = peridot PR#63 UFS0+URS0, minimal = CPU0..7 only)"
         required: true
-        default: "stage2"
+        default: "ufs"
         type: choice
         options:
-          - stage2
+          - ufs
           - minimal
+          - stage2
 
 env:
   CI_BUILD: true
@@ -228,9 +229,11 @@ jobs:
       - name: Compile SM7675 DSDT.aml (Stage-2 UFS0 + URS0 + CPU0..7)
         working-directory: build-mu-silicium/Silicium-ACPI/Platforms/Xiaomi/uke
         run: |
-          DSDT_MODE="${{ github.event.inputs.dsdt_mode || 'stage2' }}"
+          DSDT_MODE="${{ github.event.inputs.dsdt_mode || 'ufs' }}"
           if [ "$DSDT_MODE" = "minimal" ]; then
             iasl -tc -p DSDT DSDT_Minimal.asl
+          elif [ "$DSDT_MODE" = "ufs" ]; then
+            iasl -tc -p DSDT DSDT_Ufs.asl
           else
             iasl -tc -p DSDT DSDT.asl
           fi
