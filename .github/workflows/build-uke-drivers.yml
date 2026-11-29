@@ -97,19 +97,56 @@ jobs:
           Copy-Item "drivers\ukeufs\ukeufs.inf" "out-driver\ukeufs.inf" -Force
           Remove-Item "out-driver\ukeufs.obj" -Force
 
+          # --- Build ukenet.sys (Null NDIS 6.80 Virtual Ethernet Miniport) ---
+          Write-Host "`n=== Compiling ukenet.sys ==="
+          $libNdis = Get-ChildItem "$wdkArm\Lib" -Filter "ndis.lib" -Recurse | Where-Object { $_.FullName -match "arm64" } | Select-Object -First 1 -ExpandProperty FullName
+          Write-Host "libNdis   = $libNdis"
+          if (-not $libNdis) { throw "ndis.lib not found in WDK ARM64 package!" }
+
+          & $clangCl `
+            --target=arm64-pc-windows-msvc `
+            /c /kernel /GS- /O2 /W3 -fno-builtin `
+            -Wno-pragma-pack -Wno-unknown-pragmas -Wno-ignored-attributes -Wno-microsoft-anon-tag -Wno-invalid-token-paste `
+            /D_ARM64_=1 /DARM64=1 /D_WIN64=1 /DWINNT=1 /D_KERNEL_MODE=1 `
+            /DNDIS680_MINIPORT=1 /DNDIS_MINIPORT_DRIVER=1 /DNDIS_WDM=1 `
+            /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 `
+            @incArgs `
+            /Fo"out-driver\ukenet.obj" `
+            "drivers\ukenet\ukenet.c"
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl ukenet compilation failed ($LASTEXITCODE)" }
+
+          & $lldLink `
+            /MACHINE:ARM64 `
+            /SUBSYSTEM:NATIVE,10.00 `
+            /DRIVER `
+            /ENTRY:DriverEntry `
+            /INTEGRITYCHECK `
+            /NODEFAULTLIB `
+            /OPT:REF /OPT:ICF `
+            /OUT:"out-driver\ukenet.sys" `
+            "out-driver\ukenet.obj" `
+            "$libNdis" `
+            "$libNtOs"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link ukenet failed ($LASTEXITCODE)" }
+
+          Copy-Item "drivers\ukenet\ukenet.inf" "out-driver\ukenet.inf" -Force
+          Remove-Item "out-driver\ukenet.obj" -Force
+
       - name: Verify ARM64 PE header, generate catalog, and test-sign driver package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # 1. Verify PE32+ ARM64 machine (0xAA64) & Native subsystem (1)
-          $b = [IO.File]::ReadAllBytes("out-driver\ukeufs.sys")
-          $peOff = [BitConverter]::ToInt32($b, 0x3C)
-          $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
-          $subsys  = [BitConverter]::ToUInt16($b, $peOff + 24 + 68)
-          $dllChar = [BitConverter]::ToUInt16($b, $peOff + 24 + 70)
-          Write-Host ("PE Verify: Machine=0x{0:X4} (expect AA64) Subsys={1} (expect 1=NATIVE) DllChar=0x{2:X4} (ForceIntegrity={3}) Size={4}" -f $machine, $subsys, $dllChar, (($dllChar -band 0x80) -ne 0), $b.Length)
-          if ($machine -ne 0xAA64) { throw "Not an ARM64 PE binary!" }
-          if ($subsys -ne 1) { throw "Not a NATIVE kernel driver!" }
+          # 1. Verify PE32+ ARM64 machine (0xAA64) & Native subsystem (1) for ALL drivers
+          foreach ($drv in @("ukeufs.sys", "ukenet.sys")) {
+            $b = [IO.File]::ReadAllBytes("out-driver\$drv")
+            $peOff = [BitConverter]::ToInt32($b, 0x3C)
+            $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
+            $subsys  = [BitConverter]::ToUInt16($b, $peOff + 24 + 68)
+            $dllChar = [BitConverter]::ToUInt16($b, $peOff + 24 + 70)
+            Write-Host ("PE Verify $drv`: Machine=0x{0:X4} (expect AA64) Subsys={1} (expect 1=NATIVE) DllChar=0x{2:X4} (ForceIntegrity={3}) Size={4}" -f $machine, $subsys, $dllChar, (($dllChar -band 0x80) -ne 0), $b.Length)
+            if ($machine -ne 0xAA64) { throw "${drv}: Not an ARM64 PE binary!" }
+            if ($subsys -ne 1) { throw "${drv}: Not a NATIVE kernel driver!" }
+          }
 
           # 2. Locate inf2cat.exe & signtool.exe from WDK x64 package
           $wdkX64 = (Resolve-Path "wdk-pkgs\Microsoft.Windows.WDK.x64\c").Path
@@ -119,11 +156,23 @@ jobs:
           Write-Host "inf2cat=$inf2cat"
           Write-Host "signtool=$signtool"
 
-          $outAbs = (Resolve-Path "out-driver").Path
+          # Generate isolated catalogs per driver package so each .cat covers only its own INF+SYS
           if ($inf2cat) {
-            & $inf2cat "/driver:$outAbs" "/os:10_NI_ARM64" /uselocaltime
-            if ($LASTEXITCODE -ne 0) {
-              & $inf2cat "/driver:$outAbs" "/os:10_VB_ARM64" /uselocaltime
+            foreach ($pkg in @(
+              @{ Name = "ukeufs"; Files = @("ukeufs.sys", "ukeufs.inf"); Cat = "ukeufs.cat" },
+              @{ Name = "ukenet"; Files = @("ukenet.sys", "ukenet.inf"); Cat = "ukenet.cat" }
+            )) {
+              $stage = Join-Path (Get-Location).Path "stage-$($pkg.Name)"
+              New-Item -ItemType Directory -Force -Path $stage | Out-Null
+              foreach ($f in $pkg.Files) { Copy-Item "out-driver\$f" (Join-Path $stage $f) -Force }
+              Write-Host "Running inf2cat for $($pkg.Name)..."
+              & $inf2cat "/driver:$stage" "/os:10_NI_ARM64" /uselocaltime
+              if ($LASTEXITCODE -ne 0) {
+                & $inf2cat "/driver:$stage" "/os:10_VB_ARM64" /uselocaltime
+              }
+              if ($LASTEXITCODE -ne 0) { throw "inf2cat failed for $($pkg.Name) ($LASTEXITCODE)" }
+              $catPath = Join-Path $stage $pkg.Cat
+              if (Test-Path $catPath) { Copy-Item $catPath "out-driver\$($pkg.Cat)" -Force }
             }
           }
 
@@ -135,9 +184,15 @@ jobs:
 
           & $signtool sign /fd SHA256 /f "out-driver\uke-test.pfx" /p "ukewoa" "out-driver\ukeufs.sys"
           if ($LASTEXITCODE -ne 0) { throw "signtool failed on ukeufs.sys" }
+          & $signtool sign /fd SHA256 /f "out-driver\uke-test.pfx" /p "ukewoa" "out-driver\ukenet.sys"
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed on ukenet.sys" }
           if (Test-Path "out-driver\ukeufs.cat") {
             & $signtool sign /fd SHA256 /f "out-driver\uke-test.pfx" /p "ukewoa" "out-driver\ukeufs.cat"
             if ($LASTEXITCODE -ne 0) { throw "signtool failed on ukeufs.cat" }
+          }
+          if (Test-Path "out-driver\ukenet.cat") {
+            & $signtool sign /fd SHA256 /f "out-driver\uke-test.pfx" /p "ukewoa" "out-driver\ukenet.cat"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on ukenet.cat" }
           }
           Remove-Item "out-driver\uke-test.pfx" -Force
           Get-ChildItem "out-driver" | Select-Object Name, Length | Format-Table -AutoSize
