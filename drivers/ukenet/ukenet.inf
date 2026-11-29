@@ -1,0 +1,77 @@
+;
+; ukenet.inf - UKE Virtual Ethernet Adapter for Xiaomi Pad 7 (uke)
+; Root-enumerated null NDIS 6.80 miniport that satisfies NlaSvc/netprofm
+; during Windows 11 ARM64 first-boot without real network hardware.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+DriverVer   = 11/30/2026,1.0.0.0
+CatalogFile = ukenet.cat
+PnpLockdown = 1
+
+[ControlFlags]
+BasicDriverOk = *
+
+[Manufacturer]
+%Mfg% = UkeNet, NTARM64
+
+[UkeNet.NTARM64]
+%UkeNet.DevDesc% = UkeNet.ndi, root\ukenet
+
+;--- Install section ---
+
+[UkeNet.ndi]
+Characteristics    = 0x1   ; NCF_VIRTUAL
+AddReg             = UkeNet.Params
+CopyFiles          = UkeNet.CopyFiles
+*IfType            = 6     ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0     ; NdisMedium802_3
+*PhysicalMediaType = 0     ; NdisPhysicalMediumUnspecified
+
+[UkeNet.ndi.Services]
+AddService = ukenet, 2, UkeNet.Service, UkeNet.EventLog
+
+[UkeNet.Service]
+DisplayName    = %UkeNet.Service.DispName%
+ServiceType    = 1       ; SERVICE_KERNEL_DRIVER
+StartType      = 3       ; SERVICE_DEMAND_START
+ErrorControl   = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\ukenet.sys
+
+[UkeNet.EventLog]
+AddReg = UkeNet.EventLog.AddReg
+
+[UkeNet.EventLog.AddReg]
+HKR, , EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\netevent.dll"
+HKR, , TypesSupported,   0x00010001, 7
+
+[UkeNet.Params]
+HKR, Ndi,            Service,    0, "ukenet"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+;--- Copy files ---
+
+[UkeNet.CopyFiles]
+ukenet.sys
+
+[DestinationDirs]
+UkeNet.CopyFiles = 13   ; DIRID_DRIVER_STORE
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ukenet.sys = 1
+
+;--- Strings ---
+
+[Strings]
+Mfg                      = "UKE Project"
+UkeNet.DevDesc            = "UKE Virtual Ethernet Adapter"
+UkeNet.Service.DispName   = "UKE Virtual Ethernet Miniport"
+DiskName                  = "UKE Virtual Ethernet Driver Disk"
