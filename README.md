@@ -9,6 +9,17 @@ Bare-metal **Windows 11 `24H2` ARM64** (`Build 26100+`) dual-boot kit for **Xiao
 
 ---
 
+## Verified Progress & Device Screenshots
+
+> Live **Windows 11 `24H2` ARM64 (`Build 26100`)** running natively on **Xiaomi Pad 7 (`uke`)** via `ukeufs.sys` (`ACPI\UKE0001`), alongside automated **GitHub Actions `Mu-Silicium` UEFI** cloud builds (`Unicorn` AArch64 CPU-simulated):
+
+| Live Windows 11 24H2 on Xiaomi Pad 7 | Automated UEFI CI Build (`Run #33`) |
+| :---: | :---: |
+| ![Xiaomi Pad 7 running Windows 11 24H2 ARM64](assets/pad7-win11-arm64-proof.jpg) | ![GitHub Actions UEFI CI Run #33 Verified](assets/uefi-ci-build33-proof.png) |
+| *`winver` + `Task Manager` (`2% CPU`, `12% RAM`) + `This PC` (`C:` NTFS + `D:` ESP) + `ukeufs v9` GOP HUD* | *`build-uke-uefi.yml` (`UKE0001` + USB Host `PNP0D10`) build & simulation verified* |
+
+---
+
 ## Hardware Bring-Up Status (Verified on Real Device)
 
 | Subsystem | UEFI (`Mu-Silicium` Slot B) | Windows 11 24H2 ARM64 | Notes & Technical Details |
@@ -95,6 +106,14 @@ powershell -ExecutionPolicy Bypass -File .\tests\verify_workspace.ps1
 - **Networking Without Internal Wi-Fi:** Connect a USB-C hub with a **USB-to-Ethernet adapter** (`Realtek RTL8153` `rtux64w10.inf`, `ASIX AX88179` `netax88179_178a.inf`) or an **Android phone with USB Tethering enabled** (`netrndis.inf` / `usbncm.inf` inbox).
 
 ---
+
+## Attribution, Watermarking & License
+
+- **License:** [BSD-2-Clause-Patent](LICENSE) (see [NOTICE](NOTICE) for full project & upstream attributions).
+- **How to Mark Forks, Builds & Media:**
+  - **Code / Forks:** Retain `LICENSE`, `NOTICE`, SPDX headers, and credit `Based on VitalityUser/uke-woa-dualboot (https://github.com/VitalityUser/uke-woa-dualboot)`.
+  - **Screenshots & Videos:** Keep the bottom repository watermark intact or include a visible credit link:
+    `Xiaomi Pad 7 (uke) Windows 11 ARM64 by VitalityUser — https://github.com/VitalityUser/uke-woa-dualboot`
 
 ## Credits & Disclaimer
 Built on [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) and [Silicium-ACPI](https://github.com/Project-Silicium/Silicium-ACPI).

@@ -1,0 +1,20 @@
+Official Project Attribution & Watermark Notice
+=============================================
+
+Project:  Xiaomi Pad 7 (uke / SM7675) Windows 11 ARM64 + HyperOS Dual-Boot
+Author:   VitalityUser
+Repo:     https://github.com/VitalityUser/uke-woa-dualboot
+
+How This Work Must Be Marked / Credited
+--------------------------------------
+1. Source & Forks (LICENSE / BSD-2-Clause-Patent):
+   Retain copyright notices, SPDX headers, and credit:
+   "Based on VitalityUser/uke-woa-dualboot (https://github.com/VitalityUser/uke-woa-dualboot)"
+
+2. Videos, Guides, Benchmarks & Screenshots:
+   Keep the watermark visible or include a clickable attribution link:
+   "Xiaomi Pad 7 (uke) WoA Dual-Boot by VitalityUser — https://github.com/VitalityUser/uke-woa-dualboot"
+
+3. Upstream Attributions:
+   - Project-Silicium/Mu-Silicium & Silicium-ACPI (EDK2 UEFI & Qualcomm SoC framework)
+   - Microsoft Mu Basecore & WDK 10.0.26100.6584
