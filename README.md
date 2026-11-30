@@ -13,10 +13,15 @@ Bare-metal **Windows 11 `24H2` ARM64** (`Build 26100+`) dual-boot kit for **Xiao
 
 > Live **Windows 11 `24H2` ARM64 (`Build 26100`)** running natively on **Xiaomi Pad 7 (`uke`)** via `ukeufs.sys` (`ACPI\UKE0001`), alongside automated **GitHub Actions `Mu-Silicium` UEFI** cloud builds (`Unicorn` AArch64 CPU-simulated):
 
-| Live Windows 11 24H2 on Xiaomi Pad 7 | Automated UEFI CI Build (`Run #33`) |
+| Live Windows 11 24H2 on Xiaomi Pad 7 (`T=48A5`) | Task Manager & `ukeufs v9` HUD Close-Up |
 | :---: | :---: |
-| ![Xiaomi Pad 7 running Windows 11 24H2 ARM64](assets/pad7-win11-arm64-proof.jpg) | ![GitHub Actions UEFI CI Run #33 Verified](assets/uefi-ci-build33-proof.png) |
-| *`winver` + `Task Manager` (`2% CPU`, `12% RAM`) + `This PC` (`C:` NTFS + `D:` ESP) + `ukeufs v9` GOP HUD* | *`build-uke-uefi.yml` (`UKE0001` + USB Host `PNP0D10`) build & simulation verified* |
+| ![Xiaomi Pad 7 full screen Windows 11 24H2](assets/pad7-full-screen-taskmgr-thispc.jpg) | ![Task Manager 1% CPU and ukeufs v9 HUD](assets/pad7-closeup-taskmanager-hud.jpg) |
+| *Live Pad 7 running `Task Manager`, `This PC`, & `ukeufs v9` (`T=48A5`)* | *`1% CPU`, `14% Memory`, `Xiaomi Pad 7 (SM7675) - Windows 11 24H2 ARM64 [Pad7]`* |
+
+| `This PC` Storage (`C:` NTFS + `D:` ESP) | `winver` Build `26100` Verification | Automated UEFI CI Build (`Run #33`) |
+| :---: | :---: | :---: |
+| ![This PC showing C: Windows and D: ESP](assets/pad7-closeup-thispc-drives.jpg) | ![Xiaomi Pad 7 running Windows 11 winver](assets/pad7-win11-arm64-proof.jpg) | ![GitHub Actions UEFI CI Run #33 Verified](assets/uefi-ci-build33-proof.png) |
+| *`Windows (C:)` `62.4 GB` & `Local Disk (D:)` `201 MB` mounted live* | *`winver` Build `26100.1742` + `Task Manager` + `This PC`* | *`build-uke-uefi.yml` (`UKE0001` + USB Host `PNP0D10`) verified* |
 
 ---
 
