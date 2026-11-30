@@ -1,0 +1,30 @@
+## @file
+#  Gunyah virtual watchdog disable/pet DXE driver for Xiaomi Pad 7 (uke).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = UkeGunyahWdtDxe
+  FILE_GUID                      = 8B2E4C91-3D7A-4F6E-9A12-7C8E5F0B3A41
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UkeGunyahWdtDxeEntry
+
+[Sources]
+  UkeGunyahWdtDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventBeforeExitBootServicesGuid
+
+[Depex]
+  TRUE
