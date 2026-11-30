@@ -1,0 +1,17 @@
+# Exclude local diagnostics, build artifacts, raw device backups, and Windows ISOs.
+backups/
+build-mu-silicium/
+dist/
+dist-*/
+winpe-work/
+tools/
+.agents/
+*.iso
+*.wim
+*.esd
+diag_*.txt
+recovery_*.txt
+*.log
+__pycache__/
+*.pyc
+.venv/
