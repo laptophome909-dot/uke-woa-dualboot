@@ -1,11 +1,11 @@
-# Xiaomi Pad 7 (`uke` / Snapdragon 7+ Gen 3 SM7675) — Windows 11 ARM64 + Android HyperOS Dual-Boot
+# Xiaomi Pad 7 / POCO Pad X1 (`uke` / Snapdragon 7+ Gen 3 SM7675) — Windows 11 ARM64 + Android HyperOS Dual-Boot
 
 [![Build Xiaomi Pad 7 UEFI](https://github.com/VitalityUser/uke-woa-dualboot/actions/workflows/build-uke-uefi.yml/badge.svg)](https://github.com/VitalityUser/uke-woa-dualboot/actions/workflows/build-uke-uefi.yml)
 [![Build Xiaomi Pad 7 Windows Drivers](https://github.com/VitalityUser/uke-woa-dualboot/actions/workflows/build-uke-drivers.yml/badge.svg)](https://github.com/VitalityUser/uke-woa-dualboot/actions/workflows/build-uke-drivers.yml)
 
-Bare-metal **Windows 11 `24H2` ARM64** (`Build 26100+`) dual-boot kit for **Xiaomi Pad 7 (`uke`, Qualcomm Snapdragon 7+ Gen 3 / `SM7675` / `Cliffs7P`)**, running alongside untouched stock **Android HyperOS** (`slot a` / `boot_a` / `userdata`) using **Project-Silicium `Mu-Silicium` UEFI**, custom **ARM64 `ukeufs.sys` UFS boot driver (`ACPI\UKE0001`)**, and automated GitHub Actions cloud builds.
+Bare-metal **Windows 11 `24H2` ARM64** (`Build 26100+`) dual-boot kit for **Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm Snapdragon 7+ Gen 3 / `SM7675` / `Cliffs7P`)**, running alongside untouched stock **Android HyperOS** (`slot a` / `boot_a` / `userdata`) using **Project-Silicium `Mu-Silicium` UEFI**, custom **ARM64 `ukeufs.sys` UFS boot driver (`ACPI\UKE0001`)**, and automated GitHub Actions cloud builds.
 
-> **Search Keywords / Project Scope:** Xiaomi Pad 7 Windows on ARM (WoA), `uke` Windows 11 ARM64 dual boot, Snapdragon 7+ Gen 3 (`SM7675`) UEFI EDK2, `Mu-Silicium` `PalawanPkg`, `ukeufs.sys` polling UFS StorPort miniport, `KernelErrataPatcher` CallerWalk v5, HyperOS A/B dual boot.
+> **Search Keywords / Project Scope:** Xiaomi Pad 7 Windows on ARM (WoA), POCO Pad X1 Windows 11 ARM64, `uke` dual boot, Snapdragon 7+ Gen 3 (`SM7675`) UEFI EDK2, `Mu-Silicium` `PalawanPkg`, `ukeufs.sys` polling UFS StorPort miniport, `KernelErrataPatcher` CallerWalk v5, HyperOS A/B dual boot.
 
 ---
 
